@@ -2,9 +2,9 @@
 
 > Django backend for the Pelikat platform: AI photo tagging, document encryption (IC/MRZ parsing), HMAC-signed QR security, e-cert generation, badge evaluation, and HitPay payment processing.
 
-> **Staging branch?** The `staging` branch runs the same pipeline on a
-> zero-AVX CPU runtime (ONNX Runtime + RapidOCR) for the constrained staging
-> VPS. See [STAGING_DIFFERENCES.md](STAGING_DIFFERENCES.md).
+> **Model runtime?** The deployed pipeline runs the same weights on a
+> zero-AVX-safe CPU runtime (ONNX Runtime + RapidOCR, committed ONNX
+> models). See [docs/ONNX_RUNTIME_MIGRATION.md](docs/ONNX_RUNTIME_MIGRATION.md).
 
 ## Stack
 
@@ -15,6 +15,17 @@
 - Pillow
 - cryptography (document encryption)
 - HitPay payment gateway integration
+
+## OCR & model runtime
+
+The YOLO bib detector and OCR engine run on ONNX Runtime (1.20.1) +
+RapidOCR (3.3.1) from committed `.onnx` models under `models/`, with
+inference thread caps matched to the container CPU budget. `.pt`
+remains the training artifact and `best.onnx` its deployment export —
+the model architecture is unchanged; only the inference runtime is
+lighter, AVX-free, and download-free at cold start. The full rationale,
+trade-offs, benchmark template, and rollback steps are in
+[docs/ONNX_RUNTIME_MIGRATION.md](docs/ONNX_RUNTIME_MIGRATION.md).
 
 ## Quick Start
 
@@ -123,7 +134,9 @@ pelikat-api/
 ├── docker-compose.yml       # Production
 ├── .env.example
 ├── models/
-│   └── best.pt              # YOLO weights
+│   ├── best.pt               # YOLO weights (training artifact)
+│   ├── best.onnx             # YOLO bib detector (ONNX export @ imgsz 1280)
+│   └── rapidocr/             # PP-OCRv5 mobile det/rec ONNX + dicts
 ├── pelikat/
 │   ├── settings.py
 │   ├── urls.py
