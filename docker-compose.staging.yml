@@ -79,7 +79,12 @@ services:
       retries: 5
       start_period: 30s
     networks:
-      - pelikat-shared
+      pelikat-shared:
+        aliases:
+          # Explicit cross-stack alias for pelikat-web (dev/prod use the same
+          # naming scheme); the web staging stack itself keeps reaching this
+          # API at http://api:8000 via the implicit service-name alias.
+          - pelikat-api-staging
 
   # AI photo pipeline (FR-16): drains the photo_batch_items queue. Keep it
   # at one replica — see apps/ai_photos/management/commands/run_photo_worker.py.

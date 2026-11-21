@@ -24,7 +24,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11' # matches Dockerfile
+          python-version: '3.11' # matches Dockerfile.prod
           cache: pip
 
       - name: Install dependencies

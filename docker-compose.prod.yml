@@ -1,0 +1,62 @@
+version: '3.8'
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    restart: unless-stopped
+    # 16GB VPS: cap docker json-file logs so verbose logs can't fill
+    # the disk (per-container ceiling 5×10MB rotated).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      # Django has no route at "/" — any HTTP status (incl. 404) means the
+      # server is up; only connection failures mark the container unhealthy.
+      test: ["CMD-SHELL", "python -c \"import http.client; c = http.client.HTTPConnection('localhost', 8000, timeout=3); c.request('GET', '/'); c.getresponse().read()\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      pelikat-shared:
+        aliases:
+          # Pelikat-web prod stack reaches the API at http://pelikat-api-prod:8000
+          - pelikat-api-prod
+
+  # AI photo pipeline (FR-16): drains the photo_batch_items queue. Keep it
+  # at one replica — see apps/ai_photos/management/commands/run_photo_worker.py.
+  photo-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    command: python manage.py run_photo_worker
+    # SIGTERM lets the worker finish its current photo; Docker's default is
+    # to SIGKILL after 10s, which could cut a slow photo off mid-write.
+    stop_grace_period: 2m
+    environment:
+      # show progress lines live in `docker logs` (stdout is block-buffered otherwise)
+      - PYTHONUNBUFFERED=1
+    env_file:
+      - .env
+    restart: unless-stopped
+    # 16GB VPS: per-container json-file retention ceiling (verbose worker logs)
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - pelikat-shared
+
+networks:
+  pelikat-shared:
+    external: true
+    name: pelikat-shared

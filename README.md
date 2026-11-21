@@ -52,14 +52,18 @@ python manage.py runserver 0.0.0.0:8000
 #### Development (hot reload)
 
 ```bash
-docker-compose -f docker-compose.dev.yml up --build
+docker compose -f docker-compose.dev.yml up --build
 ```
 
 #### Production
 
 ```bash
-docker-compose up --build
+docker compose -f docker-compose.prod.yml up --build
 ```
+
+> There is no default compose file: pass `-f docker-compose.dev.yml` (dev)
+> or `-f docker-compose.prod.yml` (prod) explicitly. `docker compose up`
+> without `-f` does nothing.
 
 Both compose files start two services: `api` (gunicorn / runserver) and
 `photo-worker` (`python manage.py run_photo_worker`), which processes queued
@@ -127,11 +131,10 @@ pelikat-api/
 ├── manage.py
 ├── pytest.ini
 ├── requirements.txt
-├── Dockerfile               # Production
 ├── Dockerfile.dev           # Development
-├── Dockerfile.prod          # Production (alt)
+├── Dockerfile.prod          # Production (ONNX/RapidOCR, no torch)
 ├── docker-compose.dev.yml   # Development
-├── docker-compose.yml       # Production
+├── docker-compose.prod.yml  # Production
 ├── .env.example
 ├── models/
 │   ├── best.pt               # YOLO weights (training artifact)

@@ -541,7 +541,7 @@ cd pelikat-web
 npm run dev          # http://localhost:3000
 
 # Docker (both services together)
-docker compose up    # starts pelikat-api + pelikat-web
+docker compose -f ../pelikat-api/docker-compose.dev.yml up    # starts pelikat-api + photo-worker (dev)
 ```
 
 **Testing auth flow:**
