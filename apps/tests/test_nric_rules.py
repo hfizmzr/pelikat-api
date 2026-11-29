@@ -1,7 +1,9 @@
-"""Covers: FR-45, NFR06 — ICAO 9303 TD3 MRZ parser + check digits.
-Layers: pure-function golden vectors (cross-validated reference impl). Tests: 26.
+"""Covers: FR-45, NFR06 — NRIC validation + extraction rules (shape/state/serial checks, birth-date resolution, OCR-text extraction).
+Layers: pure-function golden vectors. Tests: 37.
 
-Canonical NRIC rule-set (apps/documents/nric.py) — pure function tests.
+Canonical NRIC rule-set (apps/documents/nric.py) — pure function tests
+(37 cases across 5 classes). TD3 MRZ/passport parsing is a separate
+module: apps/documents/mrz.py — see test_mrz_rules.py.
 """
 from datetime import date
 

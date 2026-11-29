@@ -1,12 +1,12 @@
-"""Covers: EXT (no census FR) — DRF global exception handler JSON-500 guarantee; adjacent NFR12 informative errors.
+"""Covers: EXT (no census FR) — DRF global exception handler validation-payload normalization; adjacent NFR12 informative errors.
 Layers: handler unit tests, list/dict payloads. Tests: 4.
 
-Regression tests for the global DRF exception handler (pelikat.exceptions).
-
-PR #9 shipped the JSON-500 guarantee; the retroactive merge audit found the
-handler crashed with AttributeError when DRF returns a LIST payload
-(e.g. array-style validation errors), re-raising as a Django HTML 500 and
-defeating the guarantee. Red-first coverage for the list-payload branch.
+Unit tests for the global DRF exception handler (pelikat.exceptions)
+normalizing 400 validation payloads: a LIST payload (e.g. array-style
+validation errors) and a DICT payload must both wrap as
+{"error": ...} without crashing — the list branch is the PR #9
+regression. (Non-DRF exceptions → JSON-500 fallback is not exercised
+here; that path is covered at the request layer.)
 """
 
 import pytest

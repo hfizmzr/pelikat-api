@@ -1,7 +1,16 @@
-"""Covers: NFR10 — collection/order transactions idempotent (UC06/UC16).
+"""Covers: NFR10 — idempotency mechanisms on badge evaluate, e-cert upload, AI-tag rewrite, REPC check-in path (UC06/UC16 adjacency).
 Layers: service unit, PostgREST mocked. Tests: 4.
 
 Idempotency Reliability Tests (NFR: All collection and order transactions shall be idempotent)
+
+These unit tests pin the per-service idempotency *mechanisms*:
+badge award de-duplication (existing badges are not re-awarded),
+e-cert storage upload with upsert=true, AI-tag replacement as a
+single delete+insert transaction, and a source-level guard that REPC
+check-ins route through an RPC. Full transactional idempotency of the
+check-in/collect RPCs themselves is pinned at the SQL level
+(apps/tests/test_repc_collection.py), and order transactions are not
+exercised here.
 """
 from unittest.mock import MagicMock, patch
 

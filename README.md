@@ -2,6 +2,12 @@
 
 > Django backend for the Pelikat platform: AI photo tagging, document encryption (IC/MRZ parsing), HMAC-signed QR security, e-cert generation, badge evaluation, and HitPay payment processing.
 
+> **Two-repo project** — Pelikat spans this backend and
+> [pelikat-web](https://github.com/hfizmzr/pelikat-web), the Next.js
+> (App Router) + Supabase frontend that depends on this service (photo
+> OCR pipeline, e-cert generation) via `DJANGO_URL` + the
+> `X-Internal-Key` header.
+>
 > **Model runtime?** The deployed pipeline runs the same weights on a
 > zero-AVX-safe CPU runtime (ONNX Runtime + RapidOCR, committed ONNX
 > models). See [docs/ONNX_RUNTIME_MIGRATION.md](docs/ONNX_RUNTIME_MIGRATION.md).

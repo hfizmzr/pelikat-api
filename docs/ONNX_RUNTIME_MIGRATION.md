@@ -118,20 +118,33 @@ set and record one row per metric.
 
 ## Rollback / compatibility
 
-To go back to the Paddle/torch runtime, restore:
+Restoring requirements and env values alone does NOT bring back the
+Paddle/torch runtime: the application code itself changed. On this
+branch `apps/ai_photos/reader.py` imports the ONNX YOLO decoder and
+`onnxruntime` at module level, and `RapidOcrEngine` imports `rapidocr`
+when constructed — with those requirements removed the modules fail
+on import, and no `.py` file in the checkout imports `paddleocr`,
+`paddle`, or `ultralytics` any more. A real rollback therefore must
+restore the previous application code, not just the environment.
 
-1. **Requirements** — `paddlepaddle`, `paddleocr`, `ultralytics`
-   (+ torch chain) in `requirements.txt`; remove the
-   `onnxruntime` / `rapidocr` pins (or keep rapidocr for a transitional
-   overlap).
-2. **Env values** — set `AI_PHOTOS_YOLO_MODEL_PATH` back to the `.pt`
+The simplest accurate procedure (redeploy from a pre-migration
+revision):
+
+1. **Code** — check out the last commit before the runtime swap
+   (`360259d feat(api): replace paddleocr runtime with rapidocr ONNX
+   pipeline` is the first migration commit; use its parent) and
+   build/deploy that image. This restores the Paddle/torch code paths.
+2. **Requirements** — that checkout's `requirements.txt` brings back
+   `paddlepaddle`, `paddleocr`, `ultralytics` (+ torch chain); the
+   `onnxruntime` / `rapidocr` pins never existed there.
+3. **Env values** — set `AI_PHOTOS_YOLO_MODEL_PATH` back to the `.pt`
    path and clear the RapidOCR model overrides
    (`AI_PHOTOS_OCR_DET_MODEL`, `AI_PHOTOS_OCR_REC_MODEL`,
    `AI_PHOTOS_OCR_REC_KEYS`); drop `AI_PHOTOS_ORT_THREADS` if
    desired.
-3. **Model files** — `.pt` weights are still committed; PaddleOCR will
-   re-download its PP-OCRv5 models on first use unless you supply them
-   explicitly.
+4. **Model files** — `.pt` weights are still committed; PaddleOCR
+   will re-download its PP-OCRv5 models on first use unless you
+   supply them explicitly.
 
 The code guards this: `settings.py` only rewrites the legacy
 `best.pt` value when `models/best.onnx` exists, so a full-runtime
