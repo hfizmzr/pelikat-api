@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 from pathlib import Path
@@ -38,7 +39,18 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.middleware.common.CommonMiddleware',
     'pelikat.middleware.InternalKeyMiddleware',
+    'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
+
+# Explicit NFR04 header pins (SecurityMiddleware sets nosniff/referrer only if
+# these are enabled; XFrameOptionsMiddleware adds X-Frame-Options).
+# XFO pinned to DENY (Django 4.0+ default; stricter than SAMEORIGIN, pointless
+# to loosen for a JSON API — no iframes expected).
+X_FRAME_OPTIONS = 'DENY'
+SECURE_CONTENT_TYPE_NOSNIFF = True
+REFERRER_POLICY = 'same-origin'
+# CSP + HSTS intentionally deferred: TLS terminates at the edge/infra, and this
+# is an API-only service (CSP/HSTS recorded as infra follow-up).
 
 ROOT_URLCONF = 'pelikat.urls'
 
@@ -128,21 +140,92 @@ HITPAY_WEBHOOK_SALT = os.environ.get('HITPAY_WEBHOOK_SALT', '')
 # Dashboard's toggled-on rails govern (payment_methods omitted from payload).
 HITPAY_PAYMENT_METHODS = os.environ.get('HITPAY_PAYMENT_METHODS', '')
 
-_AI_PHOTOS_YOLO_MODEL_PATH = os.environ.get('AI_PHOTOS_YOLO_MODEL_PATH')
+_YOLO_MODEL_ENV = os.environ.get('AI_PHOTOS_YOLO_MODEL_PATH')
+# YOLO bib detector: Ultralytics-export ONNX (see models/best.onnx; the
+# .pt source is kept out of the runtime — ONNX Runtime needs no torch).
 AI_PHOTOS_YOLO_MODEL_PATH = str(
-    Path(_AI_PHOTOS_YOLO_MODEL_PATH)
-    if _AI_PHOTOS_YOLO_MODEL_PATH and Path(_AI_PHOTOS_YOLO_MODEL_PATH).is_absolute()
-    else BASE_DIR / (_AI_PHOTOS_YOLO_MODEL_PATH or 'models/best.pt')
+    Path(_YOLO_MODEL_ENV)
+    if _YOLO_MODEL_ENV and Path(_YOLO_MODEL_ENV).is_absolute()
+    else BASE_DIR / (_YOLO_MODEL_ENV or 'models/best.onnx')
 )
+# Incident fallback (staging Portainer stale env): a stack env can still
+# carry the legacy heavy-runtime value .../best.pt, which ONNX Runtime
+# cannot parse (InvalidProtobuf crash-loop). Rather than require another
+# Portainer wipe, auto-correct ONLY the legacy default basename — a
+# deliberately custom .pt path (e.g. the master runtime with just best.pt
+# and no .onnx next to it) is left untouched because models/best.onnx
+# does not exist there; the is_file() guard keeps that configuration safe.
+_ONNX_MODEL_DEFAULT = BASE_DIR / 'models/best.onnx'
+if Path(AI_PHOTOS_YOLO_MODEL_PATH).name == 'best.pt' and _ONNX_MODEL_DEFAULT.is_file():
+    logging.getLogger(__name__).warning(
+        'AI_PHOTOS_YOLO_MODEL_PATH legacy value %s ignored — using ONNX '
+        'runtime model %s instead (.pt is the heavy-runtime format; the '
+        'staging image runs ONNX).',
+        AI_PHOTOS_YOLO_MODEL_PATH, _ONNX_MODEL_DEFAULT,
+    )
+    AI_PHOTOS_YOLO_MODEL_PATH = str(_ONNX_MODEL_DEFAULT)
 AI_PHOTOS_YOLO_CONF = float(os.environ.get('AI_PHOTOS_YOLO_CONF', '0.05'))
 AI_PHOTOS_YOLO_IOU = float(os.environ.get('AI_PHOTOS_YOLO_IOU', '0.50'))
 AI_PHOTOS_YOLO_MAX_DET = int(os.environ.get('AI_PHOTOS_YOLO_MAX_DET', '50'))
+# Reference export size of the ONNX (letterbox uses the session's fixed
+# input shape); overrides can't resize a baked square export.
 AI_PHOTOS_YOLO_IMGSZ = int(os.environ.get('AI_PHOTOS_YOLO_IMGSZ', '1280'))
 AI_PHOTOS_OCR_CONF = float(os.environ.get('AI_PHOTOS_OCR_CONF', '0.50'))
+# Bib crops are upscaled + equalised before OCR (same as the Paddle path).
 AI_PHOTOS_UPSCALE_FACTOR = int(os.environ.get('AI_PHOTOS_UPSCALE_FACTOR', '3'))
 AI_PHOTOS_CROP_PADDING_RATIO = float(os.environ.get('AI_PHOTOS_CROP_PADDING_RATIO', '0.04'))
 AI_PHOTOS_AUTO_CONFIDENCE = float(os.environ.get('AI_PHOTOS_AUTO_CONFIDENCE', '0.85'))
 AI_PHOTOS_REVIEW_CONFIDENCE = float(os.environ.get('AI_PHOTOS_REVIEW_CONFIDENCE', '0.50'))
+# RapidOCR PP-OCRv5 mobile ONNX models bundled in the repo; override
+# values are passed through as-is (deployments supply absolute paths)
+# while the defaults are BASE_DIR-anchored. det = RapidOCR's conversion of
+# PP-OCRv5_mobile_det; rec = Paddle's own en_PP-OCRv5_mobile_rec (the model
+# the PaddleOCR path used), converted with paddle2onnx 2.1.0 — RapidOCR
+# ships no en PP-OCRv5 rec. The latin rec is kept as a fallback override.
+AI_PHOTOS_OCR_DET_MODEL = os.environ.get(
+    'AI_PHOTOS_OCR_DET_MODEL', str(BASE_DIR / 'models/rapidocr/ch_PP-OCRv5_mobile_det.onnx'))
+AI_PHOTOS_OCR_REC_MODEL = os.environ.get(
+    'AI_PHOTOS_OCR_REC_MODEL', str(BASE_DIR / 'models/rapidocr/en_PP-OCRv5_mobile_rec.onnx'))
+AI_PHOTOS_OCR_REC_KEYS = os.environ.get(
+    'AI_PHOTOS_OCR_REC_KEYS', str(BASE_DIR / 'models/rapidocr/ppocrv5_en_dict.txt'))
+
+# Logging: console-first so `docker logs` shows everything, not just errors.
+# Level is env-mediated (Portainer) and defaults to INFO — DEBUG stays an
+# explicit opt-in (it is what turns on SQL query tracing, not the default).
+LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').upper()
+LOGGING = {
+    'version': 1,
+    # Keep loggers other modules already tweaked (e.g. rapidocr in reader.py).
+    'disable_existing_loggers': False,
+    'formatters': {
+        'console': {
+            'format': '%(levelname)s %(asctime)s %(name)s %(message)s',
+        },
+    },
+    'handlers': {
+        'console': {
+            'class': 'logging.StreamHandler',
+            'stream': 'ext://sys.stdout',
+            'formatter': 'console',
+        },
+    },
+    # Root at LOG_LEVEL: app/service loggers (apps.* loggers.info/warning,
+    # pelikat.exceptions) stream to `docker logs` at the configured level.
+    'root': {'handlers': ['console'], 'level': LOG_LEVEL},
+    'loggers': {
+        # Request-path loggers at INFO (Django's default would gate them at
+        # WARNING): 400s/403s/404s and allowed_hosts-misses are visible even
+        # when gunicorn access logs would otherwise be the only per-request
+        # line. Values are never logged on these paths — no tokens/PII.
+        'django.request': {'level': 'INFO'},
+        'django.server': {'level': 'INFO', 'handlers': ['console'], 'propagate': False},
+        # SQL only shows when the backend logger emits DEBUG events, so
+        # this threshold follows LOG_LEVEL: LOG_LEVEL=debug opens the
+        # SQL-tracing opt-in described above, and the INFO default (the
+        # logger rejects DEBUG records) keeps SQL silent.
+        'django.db.backends': {'level': LOG_LEVEL},
+    },
+}
 
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'UTC'

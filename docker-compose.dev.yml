@@ -11,7 +11,7 @@ services:
       - DEBUG=True
       # `*` allows any host — required when using Cloudflare Tunnel
       # because requests come through with the tunnel's public hostname.
-      - ALLOWED_HOSTS=localhost,127.0.0.1,*
+      - ALLOWED_HOSTS=*
       - SECRET_KEY=dev-secret-key-do-not-use-in-production
     env_file:
       - .env
@@ -28,7 +28,10 @@ services:
       retries: 5
       start_period: 30s
     networks:
-      - pelikat-shared
+      pelikat-shared:
+        aliases:
+          # Pelikat-web dev stack reaches the API at http://pelikat-api-dev:8000
+          - pelikat-api-dev
 
   # AI photo pipeline (FR-16): drains the photo_batch_items queue.
   # Restart it after changing apps/ai_photos — it has no autoreload.
@@ -41,6 +44,10 @@ services:
       - SECRET_KEY=dev-secret-key-do-not-use-in-production
       # show progress lines live in `docker logs` (stdout is block-buffered otherwise)
       - PYTHONUNBUFFERED=1
+      # same task caps as staging (see Dockerfile.dev thread-cap comment)
+      - OMP_NUM_THREADS=2
+      - OPENBLAS_NUM_THREADS=2
+      - MKL_NUM_THREADS=2
     env_file:
       - .env
     volumes:

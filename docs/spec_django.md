@@ -27,8 +27,8 @@ Django does **NOT** replace Supabase PostgREST. It only handles:
 pelikat-api/
 ├── manage.py
 ├── requirements.txt
-├── Dockerfile
-├── docker-compose.yml
+├── Dockerfile.prod
+├── docker-compose.prod.yml
 ├── .env
 ├── pelikat/                    # Django project settings
 │   ├── settings.py

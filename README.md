@@ -2,15 +2,36 @@
 
 > Django backend for the Pelikat platform: AI photo tagging, document encryption (IC/MRZ parsing), HMAC-signed QR security, e-cert generation, badge evaluation, and HitPay payment processing.
 
+> **Two-repo project** — Pelikat spans this backend and
+> [pelikat-web](https://github.com/hfizmzr/pelikat-web), the Next.js
+> (App Router) + Supabase frontend that depends on this service (photo
+> OCR pipeline, e-cert generation) via `DJANGO_URL` + the
+> `X-Internal-Key` header.
+>
+> **Model runtime?** The deployed pipeline runs the same weights on a
+> zero-AVX-safe CPU runtime (ONNX Runtime + RapidOCR, committed ONNX
+> models). See [docs/ONNX_RUNTIME_MIGRATION.md](docs/ONNX_RUNTIME_MIGRATION.md).
+
 ## Stack
 
 - Django 5
 - DRF (Django REST Framework)
 - Supabase (via supabase-py, psycopg2)
-- YOLOv8 (ultralytics) + PaddleOCR
+- YOLO bib detector on ONNX Runtime + RapidOCR (PP-OCRv5 mobile ONNX, bundled models)
 - Pillow
 - cryptography (document encryption)
 - HitPay payment gateway integration
+
+## OCR & model runtime
+
+The YOLO bib detector and OCR engine run on ONNX Runtime (1.20.1) +
+RapidOCR (3.3.1) from committed `.onnx` models under `models/`, with
+inference thread caps matched to the container CPU budget. `.pt`
+remains the training artifact and `best.onnx` its deployment export —
+the model architecture is unchanged; only the inference runtime is
+lighter, AVX-free, and download-free at cold start. The full rationale,
+trade-offs, benchmark template, and rollback steps are in
+[docs/ONNX_RUNTIME_MIGRATION.md](docs/ONNX_RUNTIME_MIGRATION.md).
 
 ## Quick Start
 
@@ -37,14 +58,18 @@ python manage.py runserver 0.0.0.0:8000
 #### Development (hot reload)
 
 ```bash
-docker-compose -f docker-compose.dev.yml up --build
+docker compose -f docker-compose.dev.yml up --build
 ```
 
 #### Production
 
 ```bash
-docker-compose up --build
+docker compose -f docker-compose.prod.yml up --build
 ```
+
+> There is no default compose file: pass `-f docker-compose.dev.yml` (dev)
+> or `-f docker-compose.prod.yml` (prod) explicitly. `docker compose up`
+> without `-f` does nothing.
 
 Both compose files start two services: `api` (gunicorn / runserver) and
 `photo-worker` (`python manage.py run_photo_worker`), which processes queued
@@ -69,7 +94,7 @@ All variable names/purposes (see `.env.example`; values are never committed):
 - `INTERNAL_API_KEY` — shared secret required on `/ai/*` and `/payments/*` requests (Next.js ↔ API).
 - `DOCUMENT_ENCRYPTION_KEY` — key for document encryption endpoints.
 - `SECRET_KEY`, `DEBUG`, `ALLOWED_HOSTS` — standard Django settings.
-- `AI_PHOTOS_*` (YOLO/OCR model path, confidence, IoU, upscale, crop padding, auto/review confidence thresholds) — photo pipeline tuning.
+- `AI_PHOTOS_*` (YOLO/OCR model paths, confidence, IoU, crop padding, auto/review confidence thresholds) — photo pipeline tuning.
 - `HITPAY_API_URL`, `HITPAY_API_KEY`, `HITPAY_WEBHOOK_SALT`, `HITPAY_PAYMENT_METHODS` — HitPay payment gateway (sandbox vs production base URL, webhook salt).
 
 ## Endpoints
@@ -112,14 +137,15 @@ pelikat-api/
 ├── manage.py
 ├── pytest.ini
 ├── requirements.txt
-├── Dockerfile               # Production
 ├── Dockerfile.dev           # Development
-├── Dockerfile.prod          # Production (alt)
+├── Dockerfile.prod          # Production (ONNX/RapidOCR, no torch)
 ├── docker-compose.dev.yml   # Development
-├── docker-compose.yml       # Production
+├── docker-compose.prod.yml  # Production
 ├── .env.example
 ├── models/
-│   └── best.pt              # YOLO weights
+│   ├── best.pt               # YOLO weights (training artifact)
+│   ├── best.onnx             # YOLO bib detector (ONNX export @ imgsz 1280)
+│   └── rapidocr/             # PP-OCRv5 mobile det/rec ONNX + dicts
 ├── pelikat/
 │   ├── settings.py
 │   ├── urls.py
@@ -127,7 +153,7 @@ pelikat-api/
 │   ├── wsgi.py
 │   └── middleware.py        # Internal API key validation
 └── apps/
-    ├── ai_photos/           # YOLO + PaddleOCR photo pipeline
+    ├── ai_photos/           # YOLO (ONNX) + RapidOCR photo pipeline
     ├── documents/           # IC/document encryption, MRZ & NRIC parsers
     ├── qr_security/         # HMAC sign/verify + consent codes
     ├── ecert/               # E-cert generation

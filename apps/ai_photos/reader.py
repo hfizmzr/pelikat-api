@@ -1,36 +1,71 @@
 """
 Bib reader for AI photo tagging.
 
-Runs YOLO to locate bib regions, then PaddleOCR on each crop to read
-alphanumeric bib numbers. This module only returns read results; it does not
-write Supabase tags.
+Runs the YOLO ONNX export to locate bib regions, then RapidOCR
+(PP-OCRv5 mobile ONNX) on each crop to read alphanumeric bib numbers.
+This module only returns read results; it does not write Supabase tags.
 """
 
 import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import Any
-
-# Paddle flags must be set before PaddleOCR imports Paddle internals.
-os.environ.setdefault("FLAGS_use_mkldnn", "0")
-os.environ.setdefault("FLAGS_use_onednn", "0")
-os.environ.setdefault("FLAGS_enable_pir_api", "0")
-os.environ.setdefault("FLAGS_use_pir_api", "0")
-os.environ.setdefault("FLAGS_allocator_strategy", "naive_best_fit")
-os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "1")
 
 import cv2
 import numpy as np
 from django.conf import settings
-from ultralytics import YOLO
 
-logger = logging.getLogger(__name__)
-logging.getLogger("ppocr").setLevel(logging.WARNING)
+from .onnx_yolo import OnnxDetector
 
 BIB_CLASS_KEYWORDS = ("bib", "number")
 NON_BIB_CLASS_KEYWORDS = ("runner", "person", "athlete")
 DEFAULT_BIB_REGEX = r"[A-Z]{0,4}\d{2,6}[A-Z]{0,4}"
+
+# RapidOCR's global image cap (px per side) — the old Paddle path had no
+# cap, so keep a generous bound instead of the 2000 default.
+OCR_MAX_SIDE_LEN = 6000
+
+# Text-detector settings PaddleOCR 3.x applies to PP-OCRv5_mobile_det (its
+# OCR pipeline config + the model's inference.yml). RapidOCR's own defaults
+# differ on every one of these (limit_side_len 736, box_thresh 0.5,
+# unclip 1.6, dilation on, 0.5/0.5 normalisation); with them the detector
+# fragments bib numbers ("90048" -> "004", "3297" -> "32") and reads the
+# "10KM" badge instead. Measured on 229 hand-labelled bib crops:
+# RapidOCR defaults 67 correct reads, these settings 203 (Paddle: 198).
+PADDLE_DET_PARAMS = {
+    "Det.limit_side_len": 64,
+    "Det.limit_type": "min",
+    "Det.thresh": 0.3,
+    "Det.box_thresh": 0.6,
+    "Det.unclip_ratio": 1.5,
+    "Det.use_dilation": False,
+    "Det.mean": [0.485, 0.456, 0.406],
+    "Det.std": [0.229, 0.224, 0.225],
+    # Paddle keeps every recognised line (callers apply their own conf
+    # floor) and has no small-image padding / aspect-ratio shortcut.
+    "Global.text_score": 0.0,
+    "Global.min_height": -1,
+    "Global.width_height_ratio": -1,
+}
+ORT_THREADS = int(os.environ.get("AI_PHOTOS_ORT_THREADS", "2"))
+
+# RapidOCR 3.3.1's __call__ re-applies its own text_score / box_thresh /
+# unclip_ratio defaults (0.5 / 0.5 / 1.6) on EVERY call, overriding the
+# constructor params — so these must be passed per call to take effect.
+PER_CALL_PARAMS = {
+    "text_score": PADDLE_DET_PARAMS["Global.text_score"],
+    "box_thresh": PADDLE_DET_PARAMS["Det.box_thresh"],
+    "unclip_ratio": PADDLE_DET_PARAMS["Det.unclip_ratio"],
+}
+
+# Longest side (px) an OCR crop may reach after upscaling. Bib crops are
+# usually a few hundred px, so they keep the full x3; a huge box from a
+# large photo is upscaled less (or not at all) instead of allocating
+# gigabytes inside a 2 GB worker (a 6000x4000 crop at x3 is ~650 MB/array).
+OCR_UPSCALE_MAX_SIDE = 2000
+
+logger = logging.getLogger(__name__)
+logging.getLogger("rapidocr").setLevel(logging.WARNING)
 
 _yolo_model = None
 _ocr_reader = None
@@ -66,51 +101,99 @@ def get_reader_options() -> ReaderOptions:
 def get_yolo_model():
     global _yolo_model
     if _yolo_model is None:
-        model_path = getattr(settings, "AI_PHOTOS_YOLO_MODEL_PATH", "best.pt")
+        model_path = getattr(settings, "AI_PHOTOS_YOLO_MODEL_PATH", "models/best.onnx")
         if not os.path.exists(model_path):
-            raise FileNotFoundError(f"YOLO model not found: {model_path}")
-        _yolo_model = YOLO(model_path)
+            raise FileNotFoundError(f"YOLO ONNX model not found: {model_path}")
+        _yolo_model = OnnxDetector(model_path)
     return _yolo_model
+
+
+class RapidOcrEngine:
+    """
+    PaddleOCR-compatible wrapper over RapidOCR (PP-OCRv5 mobile det+rec
+    ONNX models, bundled in models/rapidocr/ — no runtime downloads).
+
+    ``ocr(image)`` returns one page dict shaped like PaddleOCR 3.x output
+    (``rec_texts`` / ``rec_scores`` / ``rec_polys``), which both
+    iter_ocr_lines() (bib crops) and apps/documents _iter_ocr_lines()
+    consume unchanged.
+    """
+
+    def __init__(
+        self,
+        det_model_path: str,
+        rec_model_path: str,
+        rec_keys_path: str,
+        intra_op_threads: int = ORT_THREADS,
+    ):
+        from rapidocr import RapidOCR
+        from rapidocr.utils.typings import LangRec, OCRVersion
+
+        self.engine = RapidOCR(params={
+            # The old pipeline disabled textline orientation; cls adds a
+            # third session we don't need for printed bib numbers.
+            "Global.use_cls": False,
+            "Global.max_side_len": OCR_MAX_SIDE_LEN,
+            **PADDLE_DET_PARAMS,
+            "Det.ocr_version": OCRVersion.PPOCRV5,
+            "Det.model_path": str(det_model_path),
+            "Rec.ocr_version": OCRVersion.PPOCRV5,
+            "Rec.lang_type": LangRec.EN,
+            "Rec.model_path": str(rec_model_path),
+            "Rec.rec_keys_path": str(rec_keys_path),
+            "EngineConfig.onnxruntime.intra_op_num_threads": intra_op_threads,
+        })
+
+    def ocr(self, image: np.ndarray):
+        result = self.engine(image, **PER_CALL_PARAMS)
+        if result is None:
+            return []
+        boxes = result.boxes
+        if boxes is None or len(boxes) == 0:
+            return []
+        return [{
+            "rec_texts": list(result.txts or []),
+            "rec_scores": [float(score) for score in result.scores or []],
+            "rec_polys": [np.asarray(box) for box in boxes],
+        }]
 
 
 def get_ocr_reader():
     global _ocr_reader
     if _ocr_reader is None:
-        from paddleocr import PaddleOCR
-
-        _ocr_reader = PaddleOCR(
-            use_doc_orientation_classify=False,
-            use_doc_unwarping=False,
-            use_textline_orientation=False,
-            text_detection_model_name="PP-OCRv5_mobile_det",
-            text_recognition_model_name="en_PP-OCRv5_mobile_rec",
+        _ocr_reader = RapidOcrEngine(
+            settings.AI_PHOTOS_OCR_DET_MODEL,
+            settings.AI_PHOTOS_OCR_REC_MODEL,
+            settings.AI_PHOTOS_OCR_REC_KEYS,
         )
     return _ocr_reader
 
 
 def warm_up_models():
     """
-    Load both models and run each once on a blank image. The first real
-    inference otherwise pays PyTorch / Paddle start-up (~4-5 s on CPU), which
-    the first photo of a batch would feel.
+    Load both models and run each once. The first real inference otherwise
+    pays ONNX session start-up, which the first photo of a batch would feel.
     """
     options = get_reader_options()
-    blank = np.zeros((options.yolo_imgsz, options.yolo_imgsz, 3), dtype=np.uint8)
-    get_yolo_model().predict(
-        source=blank,
+    model = get_yolo_model()
+    model.predict(
+        np.zeros((model.imgsz, model.imgsz, 3), dtype=np.uint8),
         conf=options.yolo_conf,
-        imgsz=options.yolo_imgsz,
-        save=False,
-        verbose=False,
+        iou=options.yolo_iou,
+        max_det=options.yolo_max_det,
     )
-    get_ocr_reader().ocr(preprocess_for_ocr(blank[:64, :160], options.upscale_factor))
+
+    # OCR warm run on a crop containing digits so det *and* rec both load.
+    blank = np.full((64, 160, 3), 255, dtype=np.uint8)
+    cv2.putText(blank, "00", (8, 52), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (0, 0, 0), 5)
+    get_ocr_reader().ocr(blank)
 
 
 def clamp(value: int, low: int, high: int) -> int:
     return max(low, min(value, high))
 
 
-def get_class_name(model: Any, class_id: int) -> str:
+def get_class_name(model: OnnxDetector, class_id: int) -> str:
     names = getattr(model, "names", None)
     if isinstance(names, dict):
         return str(names.get(class_id, class_id)).lower()
@@ -119,8 +202,7 @@ def get_class_name(model: Any, class_id: int) -> str:
     return str(class_id).lower()
 
 
-def is_bib_detection(model: Any, box: Any) -> bool:
-    class_id = int(box.cls[0]) if box.cls is not None else -1
+def is_bib_detection(model: OnnxDetector, class_id: int) -> bool:
     class_name = get_class_name(model, class_id)
 
     if any(word in class_name for word in NON_BIB_CLASS_KEYWORDS):
@@ -129,7 +211,7 @@ def is_bib_detection(model: Any, box: Any) -> bool:
     return any(word in class_name for word in BIB_CLASS_KEYWORDS)
 
 
-def padded_crop(image: np.ndarray, xyxy: Any, padding_ratio: float):
+def padded_crop(image: np.ndarray, xyxy, padding_ratio: float):
     img_h, img_w = image.shape[:2]
     x1, y1, x2, y2 = map(int, xyxy)
 
@@ -154,11 +236,19 @@ def padded_crop(image: np.ndarray, xyxy: Any, padding_ratio: float):
 
 
 def preprocess_for_ocr(crop: np.ndarray, upscale_factor: int) -> np.ndarray:
-    upscaled = cv2.resize(
+    """x3 cubic upscale + histogram equalisation (same as the Paddle path).
+    With Paddle-matched detector settings this is the best-scoring input on
+    the labelled crop set (203 correct vs 183 on the raw crop).
+
+    The factor is capped so the upscaled crop's longest side stays within
+    OCR_UPSCALE_MAX_SIDE (never below 1x), bounding memory for huge boxes."""
+    longest = max(crop.shape[:2]) or 1
+    factor = max(1.0, min(float(upscale_factor), OCR_UPSCALE_MAX_SIDE / longest))
+    upscaled = crop if factor == 1.0 else cv2.resize(
         crop,
         None,
-        fx=upscale_factor,
-        fy=upscale_factor,
+        fx=factor,
+        fy=factor,
         interpolation=cv2.INTER_CUBIC,
     )
 
@@ -168,7 +258,7 @@ def preprocess_for_ocr(crop: np.ndarray, upscale_factor: int) -> np.ndarray:
     return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
 
-def ocr_box_height(points: Any) -> float:
+def ocr_box_height(points) -> float:
     if points is None or len(points) == 0:
         return 0.0
 
@@ -205,7 +295,7 @@ def build_bib_regex(bib_regex: str | None = None, bib_format: str | None = None)
     return re.compile(pattern, re.IGNORECASE)
 
 
-def iter_ocr_lines(ocr_result: Any):
+def iter_ocr_lines(ocr_result):
     if not ocr_result:
         return
 
@@ -224,7 +314,7 @@ def iter_ocr_lines(ocr_result: Any):
             yield line[0], str(line[1][0]), float(line[1][1])
 
 
-def extract_bib_number(ocr_result: Any, pattern: re.Pattern, min_conf: float):
+def extract_bib_number(ocr_result, pattern: re.Pattern, min_conf: float):
     candidates = []
     for points, raw_text, confidence in iter_ocr_lines(ocr_result):
         if confidence < min_conf:
@@ -285,68 +375,76 @@ def read_bibs_from_image(
     source_name: str | None = None,
     bib_regex: str | None = None,
     bib_format: str | None = None,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     options = get_reader_options()
     model = get_yolo_model()
     ocr = get_ocr_reader()
     pattern = build_bib_regex(bib_regex=bib_regex, bib_format=bib_format)
 
-    results = model.predict(
-        source=image,
+    detections = []
+    for detected in model.predict(
+        image,
         conf=options.yolo_conf,
         iou=options.yolo_iou,
         max_det=options.yolo_max_det,
-        imgsz=options.yolo_imgsz,
-        save=False,
-        verbose=False,
-    )
+    ):
+        class_id = detected["class_id"]
+        class_name = get_class_name(model, class_id)
+        yolo_confidence = float(detected["conf"])
 
-    detections = []
-    for result in results:
-        for box in result.boxes:
-            class_id = int(box.cls[0]) if box.cls is not None else -1
-            class_name = get_class_name(model, class_id)
-            yolo_confidence = float(box.conf[0]) if box.conf is not None else 0.0
+        if not is_bib_detection(model, class_id):
+            continue
 
-            if not is_bib_detection(model, box):
-                continue
+        crop, crop_box = padded_crop(image, detected["xyxy"], options.crop_padding_ratio)
+        if crop is None:
+            continue
 
-            crop, crop_box = padded_crop(image, box.xyxy[0], options.crop_padding_ratio)
-            if crop is None:
-                continue
+        ocr_result = ocr.ocr(preprocess_for_ocr(crop, options.upscale_factor))
+        candidate = extract_bib_number(ocr_result, pattern, options.ocr_conf)
 
-            processed_crop = preprocess_for_ocr(crop, options.upscale_factor)
-            ocr_result = ocr.ocr(processed_crop)
-            candidate = extract_bib_number(ocr_result, pattern, options.ocr_conf)
+        detection = {
+            "box": list(crop_box),
+            "class_id": class_id,
+            "class_name": class_name,
+            "yolo_confidence": yolo_confidence,
+            "bib_number": None,
+            "ocr_confidence": 0.0,
+            "raw_text": None,
+            "status": "discarded",
+        }
+        if candidate:
+            detection.update(
+                {
+                    "bib_number": candidate["bib_number"],
+                    "ocr_confidence": candidate["ocr_confidence"],
+                    "raw_text": candidate["raw_text"],
+                    "normalized_text": candidate["normalized_text"],
+                    "extract_score": candidate["score"],
+                    "status": status_for_confidence(candidate["ocr_confidence"], options),
+                }
+            )
+        else:
+            detection["extract_score"] = 0.0
+        detections.append(detection)
 
-            detection = {
-                "box": list(crop_box),
-                "class_id": class_id,
-                "class_name": class_name,
-                "yolo_confidence": yolo_confidence,
-                "bib_number": None,
-                "ocr_confidence": 0.0,
-                "raw_text": None,
-                "status": "discarded",
-            }
-            if candidate:
-                detection.update(
-                    {
-                        "bib_number": candidate["bib_number"],
-                        "ocr_confidence": candidate["ocr_confidence"],
-                        "raw_text": candidate["raw_text"],
-                        "normalized_text": candidate["normalized_text"],
-                        "status": status_for_confidence(candidate["ocr_confidence"], options),
-                    }
-                )
-            detections.append(detection)
-
+    # Ranking decided on staging parity data (manager-approved): select by
+    # extract score (height + length + OCR-confidence composite from
+    # extract_bib_number), then OCR confidence, then YOLO confidence.
+    # Rationale: with RapidOCR, both bib4 reads saturate at OCR conf 1.0,
+    # so (ocr_conf, yolo_conf) alone flips the old outcome to the shorter
+    # "3004" misread; the extract score restores the deterministic old
+    # outcome (longer full-number "5073" wins). Single-read samples
+    # (bib5 "499") and no-read samples (bib2) are unaffected.
     best_detection = None
     readable = [item for item in detections if item["bib_number"]]
     if readable:
         best_detection = max(
             readable,
-            key=lambda item: (item["ocr_confidence"], item["yolo_confidence"]),
+            key=lambda item: (
+                item["extract_score"],
+                item["ocr_confidence"],
+                item["yolo_confidence"],
+            ),
         )
 
     height, width = image.shape[:2]
@@ -367,7 +465,7 @@ def read_bibs_from_bytes(
     source_name: str | None = None,
     bib_regex: str | None = None,
     bib_format: str | None = None,
-) -> dict[str, Any]:
+) -> dict:
     image = decode_image(image_bytes)
     return read_bibs_from_image(
         image,
