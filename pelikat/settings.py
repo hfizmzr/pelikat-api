@@ -176,8 +176,9 @@ AI_PHOTOS_UPSCALE_FACTOR = int(os.environ.get('AI_PHOTOS_UPSCALE_FACTOR', '3'))
 AI_PHOTOS_CROP_PADDING_RATIO = float(os.environ.get('AI_PHOTOS_CROP_PADDING_RATIO', '0.04'))
 AI_PHOTOS_AUTO_CONFIDENCE = float(os.environ.get('AI_PHOTOS_AUTO_CONFIDENCE', '0.85'))
 AI_PHOTOS_REVIEW_CONFIDENCE = float(os.environ.get('AI_PHOTOS_REVIEW_CONFIDENCE', '0.50'))
-# RapidOCR PP-OCRv5 mobile ONNX models bundled in the repo; absolute or
-# BASE_DIR-relative override supported. det = RapidOCR's conversion of
+# RapidOCR PP-OCRv5 mobile ONNX models bundled in the repo; override
+# values are passed through as-is (deployments supply absolute paths)
+# while the defaults are BASE_DIR-anchored. det = RapidOCR's conversion of
 # PP-OCRv5_mobile_det; rec = Paddle's own en_PP-OCRv5_mobile_rec (the model
 # the PaddleOCR path used), converted with paddle2onnx 2.1.0 — RapidOCR
 # ships no en PP-OCRv5 rec. The latin rec is kept as a fallback override.
