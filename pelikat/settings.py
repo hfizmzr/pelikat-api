@@ -219,10 +219,10 @@ LOGGING = {
         # line. Values are never logged on these paths — no tokens/PII.
         'django.request': {'level': 'INFO'},
         'django.server': {'level': 'INFO', 'handlers': ['console'], 'propagate': False},
-        # SQL only shows when the backend logger emits DEBUG events, so
-        # this threshold follows LOG_LEVEL: LOG_LEVEL=debug opens the
-        # SQL-tracing opt-in described above, and the INFO default (the
-        # logger rejects DEBUG records) keeps SQL silent.
+        # SQL query records need BOTH prerequisites: this logger emitting
+        # DEBUG events (LOG_LEVEL=debug — the INFO default rejects them and
+        # keeps SQL silent) AND Django DEBUG=True. With the default
+        # DEBUG=False, LOG_LEVEL=debug alone produces no query traces.
         'django.db.backends': {'level': LOG_LEVEL},
     },
 }

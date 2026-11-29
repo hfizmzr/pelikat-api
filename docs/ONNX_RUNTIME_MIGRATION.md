@@ -134,6 +134,13 @@ revision):
    (`360259d feat(api): replace paddleocr runtime with rapidocr ONNX
    pipeline` is the first migration commit; use its parent) and
    build/deploy that image. This restores the Paddle/torch code paths.
+   **AVX-capable host required.** The restored Paddle/torch image can
+   only run on a host with AVX: on the staging VPS (`csnet-hazim`),
+   which has no AVX, the Paddle runtime exits with SIGILL (ExitCode
+   132) at startup — redeploying it there just re-creates the crash
+   loop this migration fixed. A rollback on that host must target an
+   AVX-capable machine, or the ONNX path remains the only option
+   there.
 2. **Requirements** — that checkout's `requirements.txt` brings back
    `paddlepaddle`, `paddleocr`, `ultralytics` (+ torch chain); the
    `onnxruntime` / `rapidocr` pins never existed there.
