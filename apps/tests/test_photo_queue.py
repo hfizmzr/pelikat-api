@@ -359,3 +359,27 @@ def test_list_storage_image_paths_walks_subfolders():
 
     assert paths == ['u/e/b/a.jpg', 'u/e/b/sub/b.png']
     assert storage.list.call_args_list[1].args[0] == 'u/e/b/sub'
+
+
+def test_list_storage_image_paths_skips_non_image_files_without_recursing():
+    storage = MagicMock()
+    storage.list.side_effect = [
+        [
+            {'name': 'a.jpg', 'id': 'img-1', 'metadata': {'size': 123}},
+            {'name': 'clip.heic', 'id': 'file-1', 'metadata': {'size': 456}},
+            {'name': '.emptyFolderPlaceholder', 'id': 'file-2', 'metadata': {}},
+            {'name': 'notes.txt'},
+            {'name': 'sub', 'id': None, 'metadata': None},
+        ],
+        [
+            {'name': 'b.webp', 'id': 'img-2', 'metadata': {'size': 789}},
+        ],
+    ]
+    sb = MagicMock()
+    sb.storage.from_.return_value = storage
+
+    with patch('apps.ai_photos.services.get_supabase_client', return_value=sb):
+        paths = services.list_storage_image_paths('race-photos', 'u/e')
+
+    assert paths == ['u/e/a.jpg', 'u/e/sub/b.webp']
+    assert [call.args[0] for call in storage.list.call_args_list] == ['u/e', 'u/e/sub']

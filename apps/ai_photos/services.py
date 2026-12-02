@@ -67,6 +67,16 @@ def read_storage_photo(
         return {'storage_path': storage_path, 'error': str(e)}
 
 
+def _is_storage_folder(entry: dict) -> bool:
+    # Supabase Storage returns id=None and metadata=None for virtual folders,
+    # whereas files carry an id and metadata dict. Minimal test stubs that omit
+    # both fall back to checking whether the name looks like a dot/extension file.
+    if 'id' in entry or 'metadata' in entry:
+        return entry.get('id') is None and entry.get('metadata') is None
+    name = entry.get('name') or ''
+    return bool(name) and not name.startswith('.') and '.' not in name
+
+
 def list_storage_image_paths(bucket: str, prefix: str) -> list[str]:
     sb = get_supabase_client()
     storage = sb.storage.from_(bucket)
@@ -84,7 +94,7 @@ def list_storage_image_paths(bucket: str, prefix: str) -> list[str]:
                 path = f"{folder.rstrip('/')}/{name}" if folder else name
                 if name.lower().endswith(IMAGE_EXTENSIONS):
                     image_paths.append(path)
-                else:
+                elif _is_storage_folder(entry):
                     walk(path)
 
             if len(entries) < STORAGE_LIST_PAGE_SIZE:
