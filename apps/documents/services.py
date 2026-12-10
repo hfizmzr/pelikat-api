@@ -155,6 +155,23 @@ def _encrypt_ic_number(ic_number: str, user_id: str) -> str:
         .decode()
 
 
+def encrypt_bank_account(account_no: str, organizer_id: str) -> str:
+    """Encrypt an organizer payout bank account number using the v2 AES-256-GCM
+    envelope keyed per organizer_id."""
+    key = _derive_key(organizer_id, "bank_account")
+    return _seal(key, account_no.encode("utf-8"), _user_aad(organizer_id, "bank_account"))\
+        .decode()
+
+
+def decrypt_bank_account(envelope: str, organizer_id: str) -> str:
+    """Decrypt a v2-encrypted organizer payout bank account number."""
+    return _unseal(
+        envelope,
+        _derive_key(organizer_id, "bank_account"),
+        _user_aad(organizer_id, "bank_account"),
+    ).decode("utf-8")
+
+
 # ── upload guardrails (pure helpers, no OCR) ─────────────────────────
 
 

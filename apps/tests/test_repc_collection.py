@@ -54,9 +54,10 @@ M032 = '032_create_audit_triggers.sql'
 M037 = '037_fix_repc_check_in_ambiguous.sql'
 M042 = '042_repc_collection_log_fields.sql'
 M063 = '063_merch_review_fixes.sql'
-# 091 carries the live (final) repc_check_in_registration body; 028/037/042/046
-# are superseded create-or-replaces of the same function.
+# 091 carries the prior repc_check_in_registration body; 096 replaces the
+# inactive error message while preserving the is_active guard.
 M091 = '091_repc_require_active_organizer.sql'
+M096 = '096_remove_subscription_add_org_tc_bank.sql'
 
 
 @pytest.mark.security
@@ -163,6 +164,14 @@ class TestRepcCheckInSql:
         """Expired organizers cannot run REPC check-in (091 live body)."""
         sql = _migration(M091)
         assert "'Organizer subscription is not active'" in sql
+        assert 'o.is_active' in sql
+
+    def test_active_organizer_guard_096_account_message(self):
+        """096 updates the inactive organizer error to 'Organizer account is not active'."""
+        sql = _migration(M096)
+        assert "'Organizer account is not active'::text" in sql
+        assert "raise exception 'Organizer account is not active';" in sql
+        assert "'Organizer subscription is not active'" not in sql
         assert 'o.is_active' in sql
 
     def test_consent_used_audit_fields(self):

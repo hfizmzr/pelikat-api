@@ -277,8 +277,7 @@ def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[in
 
 def _server_amount(sb, order_type: str, registration_id: str | None,
                    merch_order_id: str | None) -> float | None:
-    """Read the authoritative amount server-side; None = no server price
-    source (organizer_subscription only)."""
+    """Read the authoritative amount server-side; None = no server price source."""
     if order_type == 'registration' and registration_id:
         reg = (sb.table('registrations').select('category_id')
                .eq('id', registration_id).limit(1).execute())
@@ -610,6 +609,9 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
     failure, atomically releasing the slot).
     """
     order_type = data.get('order_type')
+    if order_type == 'organizer_subscription':
+        return 410, {'error': 'Organizer subscriptions are discontinued'}
+
     registration_id = data.get('registration_id')
     merch_order_id = data.get('merch_order_id')
     organizer_id = data.get('organizer_id')
@@ -618,18 +620,10 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
     sb = get_sb()
 
     # Amount authority is always server-side: registration/merch derive it
-    # from the DB price sources and the caller's number is ignored entirely;
-    # subscriptions have no server price source, so the caller's amount is
-    # used but must be positive.
+    # from the DB price sources and the caller's number is ignored entirely.
     amount = _server_amount(sb, order_type, registration_id, merch_order_id)
     if amount is None or amount <= 0:
-        if order_type == 'organizer_subscription':
-            try:
-                amount = float(data.get('amount'))
-            except (TypeError, ValueError):
-                amount = None
-        if not amount or amount <= 0:
-            return 422, {'error': 'Invalid amount'}
+        return 422, {'error': 'Invalid amount'}
 
     currency = (data.get('currency') or 'MYR').strip().upper()
     if len(currency) != 3 or not currency.isalpha():

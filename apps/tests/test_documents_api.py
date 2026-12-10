@@ -471,3 +471,34 @@ class TestThrottleScopes:
                   "user_id": USER},
             **_h())
         assert r.status_code == 201, r.status_code
+
+
+@pytest.mark.security
+class TestEncryptBankEndpoint:
+    """Track 1: /ai/documents/encrypt-bank AES-256-GCM bank account encryption."""
+
+    def test_encrypt_bank_valid(self):
+        r = Client().post(
+            "/ai/documents/encrypt-bank",
+            data=json.dumps({"account_number": "1234-5678-9012", "organizer_id": USER}),
+            content_type="application/json", **_h(),
+        )
+        assert r.status_code == 201
+        body = r.json()
+        assert body["status"] == "ok"
+        assert services.decrypt_bank_account(body["bank_account_no_encrypted"], USER) == "123456789012"
+
+    def test_encrypt_bank_missing_or_invalid_inputs(self):
+        for payload, code in [
+            ({}, 400),
+            ({"account_number": "123456", "organizer_id": "not-uuid"}, 400),
+            ({"account_number": 123456, "organizer_id": USER}, 422),
+            ({"account_number": "123", "organizer_id": USER}, 422),
+            ({"account_number": "abc12345", "organizer_id": USER}, 422),
+        ]:
+            r = Client().post(
+                "/ai/documents/encrypt-bank",
+                data=json.dumps(payload),
+                content_type="application/json", **_h(),
+            )
+            assert r.status_code == code, payload

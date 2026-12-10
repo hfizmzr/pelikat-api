@@ -346,21 +346,16 @@ class TestCreatePayment:
         assert 'currency' in response.json()['error'].lower()
         mock_create.assert_not_called()
 
-    def test_create_subscription_uses_client_amount(self, api_client):
-        """organizer_subscription has no server-side price source; the caller
-        amount is used but recorded via the claim, never trusted blindly
-        elsewhere."""
-        payments = _table()
-        sb = _claim_sb(payments=payments)
-        with patch('apps.payments.services.get_sb', return_value=sb), \
-             patch('apps.payments.services.create_payment_request',
-                   return_value={'id': 'pr-sub', 'url': 'https://x', 'status': 'pending'}):
+    def test_create_subscription_rejected_410(self, api_client):
+        """Track 1: organizer_subscription intents are retired and rejected with 410."""
+        with patch('apps.payments.services.get_sb') as mock_sb, \
+             patch('apps.payments.services.create_payment_request') as mock_create:
             response = api_client.post(
                 '/payments/create',
                 data={
                     'order_type': 'organizer_subscription',
                     'organizer_id': '33333333-3333-3333-3333-333333333333',
-                    'amount': '299.00',
+                    'amount': '99.00',
                     'email': 'org@example.com',
                     'name': 'Organizer',
                     'purpose': 'Organizer subscription',
@@ -368,35 +363,10 @@ class TestCreatePayment:
                 },
                 content_type='application/json', **_auth(),
             )
-        assert response.status_code == 201
-        _, params = sb.rpc.call_args.args
-        assert params['p_amount'] == '299.00'
-        assert params['p_order_type'] == 'organizer_subscription'
-        payments.insert.assert_not_called()
-        row = payments.update.call_args.args[0]
-        assert row['provider_request_id'] == 'pr-sub'
-
-    def test_create_subscription_rejects_nonpositive_amount(self, api_client):
-        """062 hardening: subscription amounts must be positive — there is
-        never a zero/invalid-charge path."""
-        for bad in ('0', '-5', 'abc'):
-            with patch('apps.payments.services.get_sb',
-                       return_value=_mock_sb(payments=_table())), \
-                 patch('apps.payments.services.create_payment_request') as mock_create:
-                response = api_client.post(
-                    '/payments/create',
-                    data={
-                        'order_type': 'organizer_subscription',
-                        'organizer_id': '33333333-3333-3333-3333-333333333333',
-                        'amount': bad,
-                        'email': 'org@example.com', 'name': 'Organizer',
-                        'redirect_url': 'https://x',
-                    },
-                    content_type='application/json', **_auth(),
-                )
-            assert response.status_code == 422, bad
-            assert response.json()['error'] == 'Invalid amount'
-            mock_create.assert_not_called()
+        assert response.status_code == 410
+        assert 'discontinued' in response.json()['error'].lower()
+        mock_sb.assert_not_called()
+        mock_create.assert_not_called()
 
     def test_create_idempotent_returns_existing_pending_pr(self, api_client):
         """M1/062: an is_reservation=false claim (existing pending PR) answers
@@ -436,7 +406,7 @@ class TestCreatePayment:
     def test_create_idempotent_stale_amount_releases_and_creates_fresh(
             self, api_client):
         """Amount-aware reuse: a pending PR priced at the OLD amount (e.g.
-        an admin changed the organizer subscription price from 149 → 99)
+        an organizer changed the category price from 149 → 99)
         must NOT keep serving the stale checkout. The stale row is released
         ('expired', guarded to still-pending) and a fresh PR is created at
         the CURRENT amount."""
@@ -446,7 +416,11 @@ class TestCreatePayment:
             'status': 'pending',
             'qr_code_data': None,
         }])
-        sb = _mock_sb(payments=payments)
+        sb = _mock_sb(
+            registrations=_table([{'category_id': 'cat-1'}]),
+            race_categories=_table([{'price': '99.00'}]),
+            payments=payments,
+        )
         # First claim → the stale existing pending row; after the guarded
         # release, the re-claim grants a fresh reservation slot.
         sb.rpc.return_value.execute.side_effect = [
@@ -463,14 +437,7 @@ class TestCreatePayment:
                    ) as mock_delete:
             response = api_client.post(
                 '/payments/create',
-                data={
-                    'order_type': 'organizer_subscription',
-                    'organizer_id': '33333333-3333-3333-3333-333333333333',
-                    'amount': '99.00',
-                    'email': 'org@example.com', 'name': 'Organizer',
-                    'purpose': 'Organizer subscription',
-                    'redirect_url': 'https://web.example.com/organizer/payment',
-                },
+                data={**self._payload(), 'amount': '99.00'},
                 content_type='application/json', **_auth(),
             )
         assert response.status_code == 201
@@ -500,7 +467,11 @@ class TestCreatePayment:
             'status': 'pending',
             'qr_code_data': None,
         }])
-        sb = _mock_sb(payments=payments)
+        sb = _mock_sb(
+            registrations=_table([{'category_id': 'cat-1'}]),
+            race_categories=_table([{'price': '99.00'}]),
+            payments=payments,
+        )
         sb.rpc.return_value.execute.side_effect = [
             MagicMock(data=[{'provider_request_id': 'pr-old',
                              'is_reservation': False}]),
@@ -516,14 +487,7 @@ class TestCreatePayment:
                    ) as mock_delete:
             response = api_client.post(
                 '/payments/create',
-                data={
-                    'order_type': 'organizer_subscription',
-                    'organizer_id': '33333333-3333-3333-3333-333333333333',
-                    'amount': '99.00',
-                    'email': 'org@example.com', 'name': 'Organizer',
-                    'purpose': 'Organizer subscription',
-                    'redirect_url': 'https://web.example.com/organizer/payment',
-                },
+                data={**self._payload(), 'amount': '99.00'},
                 content_type='application/json', **_auth(),
             )
         assert response.status_code == 201
@@ -541,7 +505,11 @@ class TestCreatePayment:
             'status': 'pending',
             'qr_code_data': None,
         }])
-        sb = _mock_sb(payments=payments)
+        sb = _mock_sb(
+            registrations=_table([{'category_id': 'cat-1'}]),
+            race_categories=_table([{'price': '149.00'}]),
+            payments=payments,
+        )
         sb.rpc.return_value.execute.return_value = MagicMock(
             data=[{'provider_request_id': 'pr-old', 'is_reservation': False}])
         with patch('apps.payments.services.get_sb', return_value=sb), \
@@ -551,14 +519,7 @@ class TestCreatePayment:
              patch('apps.payments.services.create_payment_request') as mock_create:
             response = api_client.post(
                 '/payments/create',
-                data={
-                    'order_type': 'organizer_subscription',
-                    'organizer_id': '33333333-3333-3333-3333-333333333333',
-                    'amount': '149.00',
-                    'email': 'org@example.com', 'name': 'Organizer',
-                    'purpose': 'Organizer subscription',
-                    'redirect_url': 'https://web.example.com/organizer/payment',
-                },
+                data={**self._payload(), 'amount': '149.00'},
                 content_type='application/json', **_auth(),
             )
         assert response.status_code == 200

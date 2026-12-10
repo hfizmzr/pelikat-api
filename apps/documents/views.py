@@ -19,6 +19,7 @@ from .services import (
     _encrypt_ic_number,
     assert_image_dimensions,
     delete_document,
+    encrypt_bank_account,
     encrypt_document,
     is_safe_document_path,
     sniff_image_mime,
@@ -34,6 +35,7 @@ logger = logging.getLogger(__name__)
 # UserScopedRateThrottle already keys per user id / forwarded client IP.
 _THROTTLES = [UserScopedRateThrottle]
 _PASSPORT_RE = r"^[A-Za-z0-9]{5,15}$"
+_BANK_ACCOUNT_RE = r"^[0-9]{6,25}$"
 
 
 def _is_uuid(value) -> bool:
@@ -211,6 +213,37 @@ def encrypt_ic_view(request):
         "ic_encrypted": _encrypt_ic_number(ic_number, user_id),
         "needs_review": needs_review,
         "warnings": warnings,
+    }, status=201)
+
+
+@api_view(["POST"])
+@throttle_classes(_THROTTLES)
+def encrypt_bank_view(request):
+    """
+    POST /ai/documents/encrypt-bank (JSON)
+
+      {"account_number": "123456789012", "organizer_id": uuid}
+
+    201 -> {"status": "ok", "bank_account_no_encrypted": v2 envelope JSON string}
+    """
+    data = request.data if isinstance(request.data, dict) else {}
+    account_number = data.get("account_number")
+    organizer_id = data.get("organizer_id")
+
+    if not account_number or not organizer_id:
+        return Response({"error": "account_number and organizer_id are required"}, status=400)
+    if not _is_uuid(organizer_id):
+        return Response({"error": "organizer_id must be a UUID"}, status=400)
+    if not isinstance(account_number, str):
+        return Response({"error": "account_number must be a string"}, status=422)
+
+    normalized = re.sub(r"[\s-]+", "", account_number.strip())
+    if not re.fullmatch(_BANK_ACCOUNT_RE, normalized):
+        return Response({"error": "Bank account number must be 6 to 25 digits"}, status=422)
+
+    return Response({
+        "status": "ok",
+        "bank_account_no_encrypted": encrypt_bank_account(normalized, str(organizer_id)),
     }, status=201)
 
 
