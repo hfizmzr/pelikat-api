@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 import threading
 import time
 from datetime import UTC, datetime
@@ -417,3 +418,74 @@ def delete_document(encrypted_path: str) -> None:
     """Delete encrypted IC document from storage."""
     sb = get_supabase_client()
     sb.storage.from_(BUCKET).remove([encrypted_path])
+
+
+# ── REPC representative proof (Track 4, migration 099) ───────────────
+# Face + IC photos captured at the race-kit counter when a representative
+# collects with a forwarded QR and no consent code. Same v2 envelope as IC
+# documents, keyed per registration with its own HKDF purposes so proof
+# blobs can never be swapped with runner documents. Deleted by the 099
+# pg_cron purge 30 days after the event.
+
+REPC_PROOF_BUCKET = "repc-proxy-proofs"
+MAX_PROOF_BYTES = 4 * 1024 * 1024   # per photo; two fit the 10MB stream cap
+_UUID_PART = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+_REPC_PROOF_PATH_RE = re.compile(
+    rf"^({_UUID_PART})/({_UUID_PART})/[0-9]{{10,16}}-(face|ic)\.enc$")
+
+
+def _repc_proof_key(registration_id: str) -> tuple[bytes, bytes]:
+    return (_derive_key(registration_id, "repc_proof"),
+            _user_aad(registration_id, "repc_proof"))
+
+
+def encrypt_repc_proof(face: bytes, ic: bytes, event_id: str, registration_id: str,
+                       ic_number: str | None = None) -> dict:
+    """Seal and upload both proof photos. If the second upload fails the
+    first is removed, so a failed call leaves nothing behind."""
+    sb = get_supabase_client()
+    bucket = sb.storage.from_(REPC_PROOF_BUCKET)
+    key, aad = _repc_proof_key(registration_id)
+    ts = int(time.time() * 1000)
+    face_path = f"{event_id}/{registration_id}/{ts}-face.enc"
+    ic_path = f"{event_id}/{registration_id}/{ts}-ic.enc"
+    options = {"content-type": "application/octet-stream", "upsert": "false"}
+
+    bucket.upload(path=face_path, file=_seal(key, face, aad), file_options=options)
+    try:
+        bucket.upload(path=ic_path, file=_seal(key, ic, aad), file_options=options)
+    except Exception:
+        try:
+            bucket.remove([face_path])
+        except Exception:  # noqa: BLE001 — best-effort rollback; the 099 purge sweeps leftovers
+            logger.warning("repc proof rollback failed for %s", face_path)
+        raise
+
+    result: dict = {"face_path": face_path, "ic_path": ic_path, "ic_number_encrypted": None}
+    if ic_number:
+        ikey = _derive_key(registration_id, "repc_ic_number")
+        result["ic_number_encrypted"] = _seal(
+            ikey, ic_number.encode("utf-8"), _user_aad(registration_id, "repc_ic_number")).decode()
+    return result
+
+
+def is_safe_repc_proof_path(path, registration_id: str) -> bool:
+    """'{event_id}/{registration_id}/{ts}-(face|ic).enc' with the given
+    registration as the second segment; anything else is refused."""
+    if not isinstance(path, str):
+        return False
+    match = _REPC_PROOF_PATH_RE.fullmatch(path)
+    return bool(match) and match.group(2) == str(registration_id).lower()
+
+
+def decrypt_repc_proof(path: str, registration_id: str) -> bytes:
+    sb = get_supabase_client()
+    envelope = sb.storage.from_(REPC_PROOF_BUCKET).download(path)
+    key, aad = _repc_proof_key(registration_id)
+    return _unseal(envelope, key, aad)
+
+
+def delete_repc_proofs(paths: list[str]) -> None:
+    sb = get_supabase_client()
+    sb.storage.from_(REPC_PROOF_BUCKET).remove(paths)
+
