@@ -14,9 +14,12 @@ def create_payment_view(request):
     """
     POST /payments/create  (internal-key)
 
-    Body: {order_type, registration_id?, merch_order_id?, organizer_id?,
-           runner_id?, amount, currency?, payment_methods?, email, name,
-           phone?, purpose, redirect_url}
+    Body: {order_type, registration_id?, merch_order_id?, merch_checkout_id?,
+           organizer_id?, runner_id?, amount, currency?, payment_methods?,
+           email, name, phone?, purpose, redirect_url}
+
+    order_type merch_checkout (098) pays a whole runner merch checkout
+    (one HitPay request for every organizer order in it).
     """
     required = ('order_type', 'amount', 'email', 'name')
     missing = [f for f in required if not request.data.get(f)]
@@ -25,6 +28,9 @@ def create_payment_view(request):
     if request.data.get('order_type') == 'registration' \
             and not request.data.get('registration_id'):
         return Response({'error': 'registration_id is required'}, status=400)
+    if request.data.get('order_type') == 'merch_checkout' \
+            and not request.data.get('merch_checkout_id'):
+        return Response({'error': 'merch_checkout_id is required'}, status=400)
 
     status, body = services.create_payment(request.data)
     return Response(body, status=status)
@@ -49,7 +55,8 @@ def hitpay_webhook_view(request):
 @api_view(['GET'])
 def payment_status_view(request):
     """
-    GET /payments/status?reference_number=<registration_id>  (internal-key)
+    GET /payments/status?reference_number=<registration_id | merch_order_id |
+        merch_checkout_id>  (internal-key)
     """
     reference_number = request.query_params.get('reference_number')
     if not reference_number:

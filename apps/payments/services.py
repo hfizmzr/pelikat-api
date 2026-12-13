@@ -130,33 +130,41 @@ def _confirm_rpc(sb, pr_id: str, succeeded: dict | None) -> None:
 def _finalize_merch_order(sb, pr_id: str) -> None:
     """059 leaves merch_orders transitions to the Django service: the
     existing merch_confirm_payment rpc (062, service role; idempotent by
-    payment_ref) does pending → confirmed + paid_at. Best-effort — an
-    expired/cancelled reservation cannot be confirmed and must never
-    fail the surrounding confirm (the webhook would release its event
-    for redelivery instead of finishing). A completed payment row gets
-    a later retry of this finalize from the status poll (the webhook is
-    one-shot and reconcile only polls pending rows)."""
-    row = None
+    payment_ref) does pending → confirmed + paid_at. Since 098 a runner
+    checkout (order_type merch_checkout) is finalized by
+    merch_confirm_checkout, which confirms every organizer order in it.
+    Best-effort — an expired/cancelled reservation cannot be confirmed
+    and must never fail the surrounding confirm (the webhook would
+    release its event for redelivery instead of finishing). A completed
+    payment row gets a later retry of this finalize from the status poll
+    (the webhook is one-shot and reconcile only polls pending rows)."""
+    target = '?'
     try:
-        rows = (sb.table('payments').select('order_type,merch_order_id')
+        rows = (sb.table('payments')
+                .select('order_type,merch_order_id,merch_checkout_id')
                 .eq('provider_request_id', pr_id).limit(1).execute())
-        row = next((r for r in (rows.data or [])
-                    if r.get('order_type') == 'merch'
-                    and r.get('merch_order_id')), None)
-        if row:
-            sb.rpc('merch_confirm_payment', {
-                'p_order_id': row['merch_order_id'],
+        row = next(iter(rows.data or []), None) or {}
+        if row.get('order_type') == 'merch_checkout' and row.get('merch_checkout_id'):
+            target = row['merch_checkout_id']
+            sb.rpc('merch_confirm_checkout', {
+                'p_checkout_id': target,
                 'p_payment_ref': pr_id,
                 'p_payment_method': None,  # keep the checkout-time method
             }).execute()
-            logger.info('merch order %s confirmed for PR %s',
-                        row['merch_order_id'], pr_id)
+            logger.info('merch checkout %s confirmed for PR %s', target, pr_id)
+        elif row.get('order_type') == 'merch' and row.get('merch_order_id'):
+            target = row['merch_order_id']
+            sb.rpc('merch_confirm_payment', {
+                'p_order_id': target,
+                'p_payment_ref': pr_id,
+                'p_payment_method': None,  # keep the checkout-time method
+            }).execute()
+            logger.info('merch order %s confirmed for PR %s', target, pr_id)
     except Exception:
-        logger.exception('merch_confirm_payment best-effort failed for '
-                         'PR %s — merch order %s left pending; retried '
-                         'by the status-poll finalize retry (no '
-                         'double-finalize risk)', pr_id,
-                         row['merch_order_id'] if row else '?')
+        logger.exception('merch finalize best-effort failed for PR %s — '
+                         'merch order/checkout %s left pending; retried by '
+                         'the status-poll finalize retry (no '
+                         'double-finalize risk)', pr_id, target)
 
 
 def _payment_response(provider_request_id, checkout_url, qr_code,
@@ -276,7 +284,8 @@ def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[in
 # ── CREATE ───────────────────────────────────────────────────
 
 def _server_amount(sb, order_type: str, registration_id: str | None,
-                   merch_order_id: str | None) -> float | None:
+                   merch_order_id: str | None,
+                   merch_checkout_id: str | None = None) -> float | None:
     """Read the authoritative amount server-side; None = no server price source."""
     if order_type == 'registration' and registration_id:
         reg = (sb.table('registrations').select('category_id')
@@ -295,6 +304,23 @@ def _server_amount(sb, order_type: str, registration_id: str | None,
                  .eq('order_id', merch_order_id).execute())
         return sum(float(i['unit_price']) * int(i['quantity'])
                    for i in (items.data or []))
+    if order_type == 'merch_checkout' and merch_checkout_id:
+        # 098: listed item prices + each organizer order's flat delivery
+        # fee, re-read from the rows merch_checkout() priced (the caller's
+        # number is never trusted). Cancelled orders are not charged.
+        orders = (sb.table('merch_orders').select('id,delivery_fee,status')
+                  .eq('checkout_id', merch_checkout_id).execute())
+        live = [o for o in (orders.data or []) if o.get('status') != 'cancelled']
+        if not live:
+            return None
+        items = (sb.table('merch_order_items').select('quantity,unit_price')
+                 .in_('order_id', [o['id'] for o in live]).execute())
+        total = Decimal(0)
+        for i in items.data or []:
+            total += Decimal(str(i['unit_price'])) * int(i['quantity'])
+        for o in live:
+            total += Decimal(str(o.get('delivery_fee') or 0))
+        return float(total)
     return None
 
 
@@ -335,11 +361,13 @@ SENTINEL_RECOVER_AFTER = timedelta(minutes=2)
 SENTINEL_METADATA_KEY = 'metadata[pelikat_order]'
 
 
-def _split_target(registration_id, merch_order_id, organizer_id):
+def _split_target(registration_id, merch_order_id, organizer_id,
+                  merch_checkout_id=None):
     """The one target-scoped column/value pair for this order (the same
     keys claim_payment_slot serializes on)."""
     for column, value in (('registration_id', registration_id),
                           ('merch_order_id', merch_order_id),
+                          ('merch_checkout_id', merch_checkout_id),
                           ('organizer_id', organizer_id)):
         if value:
             return column, value
@@ -348,7 +376,8 @@ def _split_target(registration_id, merch_order_id, organizer_id):
 
 def _recover_abandoned_sentinel(sb, *, order_type, registration_id,
                                 merch_order_id, organizer_id,
-                                amount, currency) -> tuple[int, dict] | None:
+                                amount, currency,
+                                merch_checkout_id=None) -> tuple[int, dict] | None:
     """063/064 in_progress-branch recovery (PR#23 CodeRabbit Major).
 
     Ordered per the 064 runbook:
@@ -370,7 +399,8 @@ def _recover_abandoned_sentinel(sb, *, order_type, registration_id,
     not name THIS exact target, or whose amount/currency disagree, is
     never adopted (no cross-tenant leakage).
     """
-    column, value = _split_target(registration_id, merch_order_id, organizer_id)
+    column, value = _split_target(registration_id, merch_order_id,
+                                  organizer_id, merch_checkout_id)
     if column is None:
         return None
     target = str(value)
@@ -614,6 +644,7 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
 
     registration_id = data.get('registration_id')
     merch_order_id = data.get('merch_order_id')
+    merch_checkout_id = data.get('merch_checkout_id')
     organizer_id = data.get('organizer_id')
     runner_id = data.get('runner_id')
 
@@ -621,7 +652,8 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
 
     # Amount authority is always server-side: registration/merch derive it
     # from the DB price sources and the caller's number is ignored entirely.
-    amount = _server_amount(sb, order_type, registration_id, merch_order_id)
+    amount = _server_amount(sb, order_type, registration_id, merch_order_id,
+                            merch_checkout_id)
     if amount is None or amount <= 0:
         return 422, {'error': 'Invalid amount'}
 
@@ -640,6 +672,7 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
         'p_runner_id': runner_id,
         'p_amount': f'{amount:.2f}',
         'p_currency': currency,
+        'p_merch_checkout_id': merch_checkout_id,
     }).execute()
     claim_rows = claim_result.data if isinstance(claim_result.data, list) else []
     claim_row = claim_rows[0] if claim_rows else None
@@ -652,7 +685,8 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
         recovery = _recover_abandoned_sentinel(
             sb, order_type=order_type, registration_id=registration_id,
             merch_order_id=merch_order_id, organizer_id=organizer_id,
-            amount=amount, currency=currency)
+            amount=amount, currency=currency,
+            merch_checkout_id=merch_checkout_id)
         if isinstance(recovery, tuple):
             return recovery  # adopted a pending/completed orphan PR
         if recovery is _RECOVERY_RETRY:
@@ -763,7 +797,7 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
     for i, method in enumerate(payment_methods):
         payload[f'payment_methods[{i}]'] = method
 
-    reference_number = registration_id or merch_order_id
+    reference_number = registration_id or merch_order_id or merch_checkout_id
     if reference_number:
         payload['reference_number'] = str(reference_number)
     # Recovery scope key: one metadata pair naming order_type + target id,
@@ -771,7 +805,8 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
     # logical order (organizer_subscription has no reference_number at
     # all). Non-secret, well within HitPay's metadata limits (≤50 keys/
     # ≤500-char values).
-    _scope_target = registration_id or merch_order_id or organizer_id
+    _scope_target = (registration_id or merch_order_id or merch_checkout_id
+                     or organizer_id)
     if _scope_target:
         payload[SENTINEL_METADATA_KEY] = f'{order_type}:{_scope_target}'
     if data.get('phone'):
@@ -866,12 +901,17 @@ def _status_poll_finished(pr_id: str) -> None:
 
 def get_payment_status(reference_number: str) -> tuple[int, dict]:
     """Latest payment row for a reference number (the same
-    registration_id or merch_order_id the PR's reference_number carries)."""
+    registration_id, merch_order_id or merch_checkout_id the PR's
+    reference_number carries). Child settlement rows of a checkout
+    (098, parent_payment_id set) share merch_order_id but are never the
+    HitPay anchor, so they are excluded."""
     sb = get_sb()
     result = (sb.table('payments')
               .select('status,payment_rail,provider_request_id')
               .or_(f'registration_id.eq.{reference_number},'
-                   f'merch_order_id.eq.{reference_number}')
+                   f'merch_order_id.eq.{reference_number},'
+                   f'merch_checkout_id.eq.{reference_number}')
+              .is_('parent_payment_id', 'null')
               .order('created_at', desc=True)
               .limit(1)
               .execute())
@@ -1097,7 +1137,10 @@ def refund_payment(provider_request_id: str, amount: str | None) -> tuple[int, d
 
     sb.table('audit_log').insert({
         'action': 'payment_refunded',
-        'target_id': payment.get('registration_id') or payment.get('organizer_id'),
+        'target_id': (payment.get('registration_id')
+                      or payment.get('merch_checkout_id')
+                      or payment.get('merch_order_id')
+                      or payment.get('organizer_id')),
         'metadata': {
             'provider_request_id': provider_request_id,
             'amount': refund_amount,
@@ -1225,7 +1268,10 @@ def reconcile_stale_payments() -> dict:
 
             sb.table('audit_log').insert({
                 'action': 'payment_reconciled',
-                'target_id': payment.get('registration_id') or payment.get('organizer_id'),
+                'target_id': (payment.get('registration_id')
+                              or payment.get('merch_checkout_id')
+                              or payment.get('merch_order_id')
+                              or payment.get('organizer_id')),
                 'metadata': {
                     'provider_request_id': provider_request_id,
                     'hitpay_status': status,

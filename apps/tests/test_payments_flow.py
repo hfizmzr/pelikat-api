@@ -25,8 +25,9 @@ def _table(data=None):
     t = MagicMock()
     t.select.return_value.eq.return_value.limit.return_value.execute.return_value = \
         MagicMock(data=data if data is not None else [])
-    t.select.return_value.or_.return_value.order.return_value.limit.return_value \
-        .execute.return_value = MagicMock(data=data if data is not None else [])
+    t.select.return_value.or_.return_value.is_.return_value.order.return_value \
+        .limit.return_value.execute.return_value = \
+        MagicMock(data=data if data is not None else [])
     t.select.return_value.eq.return_value.lt.return_value.execute.return_value = \
         MagicMock(data=data if data is not None else [])
     t.select.return_value.eq.return_value.order.return_value.limit.return_value \
