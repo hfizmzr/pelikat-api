@@ -116,6 +116,7 @@ REST_FRAMEWORK = {
         'ic_doc_delete': '30/hour',
         'repc_proof_upload': '300/hour',
         'repc_proof_view': '600/hour',
+        'bank_encrypt': '30/hour',
     },
 }
 

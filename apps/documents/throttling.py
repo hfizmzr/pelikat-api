@@ -26,8 +26,19 @@ _SCOPE_BY_URL_NAME = {
     "documents_repc_proof_encrypt": "repc_proof_upload",
     "documents_repc_proof_view": "repc_proof_view",
     "documents_repc_proof_delete": "ic_doc_delete",
+    # Organizer bank details (Track 1): one budget per organizer
+    "documents_encrypt_bank": "bank_encrypt",
 }
 _DEFAULT_SCOPE = "ic_doc_upload"
+
+# Routes keyed on one body field only, so adding another identity field
+# can't buy a fresh budget. Everything else keys on user_id.
+_IDENT_FIELD_BY_URL_NAME = {
+    "documents_repc_proof_encrypt": "event_id",
+    "documents_repc_proof_view": "registration_id",
+    "documents_repc_proof_delete": "registration_id",
+    "documents_encrypt_bank": "organizer_id",
+}
 
 
 class UserScopedRateThrottle(SimpleRateThrottle):
@@ -51,9 +62,10 @@ class UserScopedRateThrottle(SimpleRateThrottle):
             # Body may not be a mapping (JSON array/null, scalar) — `.get`
             # on it raises AttributeError, not ParseError → 500.
             data = request.data if isinstance(request.data, dict) else {}
-            # REPC proof calls carry no user: key on the event (uploads) or
-            # the registration (view/delete) instead of the shared BFF IP.
-            user_id = data.get("user_id") or data.get("event_id") or data.get("registration_id")
+            # REPC proof and bank calls carry no user: key on the event
+            # (proof uploads), the registration (proof view/delete) or the
+            # organizer (bank) instead of the shared BFF IP.
+            user_id = data.get(_IDENT_FIELD_BY_URL_NAME.get(url_name, "user_id"))
         except ParseError:
             user_id = None
         if not user_id:

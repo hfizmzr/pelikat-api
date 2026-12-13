@@ -502,3 +502,23 @@ class TestEncryptBankEndpoint:
                 content_type="application/json", **_h(),
             )
             assert r.status_code == code, payload
+
+    def test_bank_budget_is_per_organizer(self, monkeypatch, settings):
+        # CodeRabbit #30: organizers behind the BFF no longer share the
+        # 10/hour IC upload budget; each organizer gets its own counter.
+        cache.clear()
+        rates = dict(settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"], bank_encrypt="1/hour", ic_doc_upload="1/hour")
+        monkeypatch.setattr("rest_framework.throttling.SimpleRateThrottle.THROTTLE_RATES", rates)
+
+        def post(organizer_id):
+            return Client().post(
+                "/ai/documents/encrypt-bank",
+                data=json.dumps({"account_number": "123456789012", "organizer_id": organizer_id}),
+                content_type="application/json", **_h(),
+            ).status_code
+
+        other = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        assert post(USER) == 201
+        assert post(other) == 201
+        assert post(USER) == 429
+        cache.clear()

@@ -362,7 +362,10 @@ def purge_third_party_original(sb, photo: dict) -> None:
     """
     Third-party photos are never sold in-app, so the clean upload is deleted
     once its watermarked copy exists. A failed delete leaves a stray private
-    file behind; the photo itself is fine, so it is only logged.
+    file behind; the photo itself is fine, so it is only logged. If the
+    delete succeeds but recording it fails, the row still names the deleted
+    original: process_photo notices the unreadable original on the next
+    reprocess, finishes the purge and reads the watermarked copy instead.
     """
     try:
         sb.storage.from_(RACE_PHOTOS_BUCKET).remove([photo['original_path']])
@@ -381,6 +384,18 @@ def photo_source(photo: dict | None, storage_path: str) -> tuple[str, str]:
     if photo.get('watermarked_path'):
         return WATERMARKED_BUCKET, photo['watermarked_path']
     raise FileNotFoundError('The photo file is gone (no original or watermarked copy).')
+
+
+def _purge_was_interrupted(photo: dict, bucket: str) -> bool:
+    """
+    A third-party photo whose original can't be read although the row still
+    names it, while its watermarked copy exists: the purge deleted the file
+    but never recorded it (see purge_third_party_original).
+    """
+    return (bucket == RACE_PHOTOS_BUCKET
+            and photo.get('owner_type') == 'third_party'
+            and bool(photo.get('original_path'))
+            and bool(photo.get('watermarked_path')))
 
 
 def process_photo(
@@ -417,6 +432,12 @@ def process_photo(
 
     if has_photo:
         result = read_storage_photo(source_path, bucket=bucket, sb=sb, keep_bytes=True)
+        if result.get('error') and _purge_was_interrupted(photo, bucket):
+            logger.warning('original of third-party photo %s is unreadable; finishing its purge',
+                           photo['photo_id'])
+            purge_third_party_original(sb, photo)
+            bucket, source_path = WATERMARKED_BUCKET, photo['watermarked_path']
+            result = read_storage_photo(source_path, bucket=bucket, sb=sb, keep_bytes=True)
     else:
         result = read_storage_photo(storage_path, sb=sb)
     image_bytes = result.pop('image_bytes', None)
@@ -519,11 +540,13 @@ def has_purged_photos(event_id: str, prefix: str) -> bool:
     storage listing can't see them, but enqueue_photo_batch re-queues them.
     """
     sb = get_supabase_client()
-    res = (sb.table('event_photos').select('id')
-           .eq('event_id', event_id)
-           .is_('original_path', 'null')
-           .like('storage_path', f"{prefix.strip('/')}/%")
-           .limit(1).execute())
+    query = (sb.table('event_photos').select('id')
+             .eq('event_id', event_id)
+             .is_('original_path', 'null'))
+    folder = prefix.strip('/')
+    if folder:  # '' or '/' is the bucket root, as for storage listing
+        query = query.like('storage_path', f'{folder}/%')
+    res = query.limit(1).execute()
     return bool(res.data)
 
 

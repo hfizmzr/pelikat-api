@@ -45,7 +45,10 @@ def _font(size: int):
     try:
         return ImageFont.truetype(_FONT_PATH, size)
     except OSError:
-        return ImageFont.load_default(size)
+        try:
+            return ImageFont.load_default(size)
+        except TypeError:  # Pillow < 10.1 has no sized default font
+            return ImageFont.load_default()
 
 
 def _open(image_bytes: bytes, max_long_edge: int) -> Image.Image:

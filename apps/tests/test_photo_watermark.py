@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from django.core.management import CommandError, call_command
-from PIL import Image
+from PIL import Image, ImageChops, ImageFont
 from rest_framework.test import APIRequestFactory
 
 from apps.ai_photos import services, views, watermark
@@ -63,15 +63,18 @@ def test_exif_rotation_is_applied():
     assert (result.width, result.height) == (400, 800)
 
 
+def changed_pixels(a: Image.Image, b: Image.Image, threshold: int = 25) -> int:
+    """Pixels whose largest channel difference exceeds threshold (works on Pillow >= 10.0)."""
+    r, g, bl = ImageChops.difference(a, b).split()
+    peak = ImageChops.lighter(ImageChops.lighter(r, g), bl)
+    return peak.point(lambda v: 255 if v > threshold else 0).histogram()[255]
+
+
 def test_text_covers_every_quadrant():
     plain = Image.new('RGB', (1200, 800), (40, 90, 160))
     marked = Image.open(BytesIO(watermark.render_watermark(jpeg(1200, 800), 'Snap Studio').jpeg)).convert('RGB')
     for box in ((0, 0, 600, 400), (600, 0, 1200, 400), (0, 400, 600, 800), (600, 400, 1200, 800)):
-        changed = sum(
-            1 for a, b in zip(plain.crop(box).get_flattened_data(), marked.crop(box).get_flattened_data(), strict=True)
-            if max(abs(x - y) for x, y in zip(a, b, strict=True)) > 25
-        )
-        assert changed > 500, box
+        assert changed_pixels(plain.crop(box), marked.crop(box)) > 500, box
 
 
 @pytest.mark.parametrize('name, expected', [
@@ -97,6 +100,21 @@ def test_decompression_bomb_is_refused():
 
 def test_missing_font_falls_back_to_default():
     with patch.object(watermark, '_FONT_PATH', '/nonexistent/font.ttf'):
+        result = watermark.render_watermark(jpeg(300, 200), 'Pelikat')
+    assert result.width == 300
+
+
+def test_font_fallback_without_sized_default_font():
+    # Pillow < 10.1: load_default() takes no size.
+    real = ImageFont.load_default
+
+    def old_pillow(*args):
+        if args:
+            raise TypeError('load_default() takes 0 positional arguments but 1 was given')
+        return real()
+
+    with patch.object(watermark, '_FONT_PATH', '/nonexistent/font.ttf'), \
+         patch.object(watermark.ImageFont, 'load_default', side_effect=old_pillow):
         result = watermark.render_watermark(jpeg(300, 200), 'Pelikat')
     assert result.width == 300
 
@@ -177,6 +195,36 @@ def test_third_party_original_is_purged_after_tags():
     assert rpc_names(sb) == ['photo_set_watermark', 'replace_ai_photo_tags', 'photo_set_watermark']
     assert sb.rpc.call_args.args[1] == {'p_photo_id': PHOTO, 'p_status': 'purged'}
     sb.storage.from_.return_value.remove.assert_called_once_with(['u/e/b/a.jpg'])
+
+
+def test_interrupted_purge_finishes_and_reads_the_watermarked_copy():
+    # The original was deleted but the 'purged' RPC never landed, so the row
+    # still names it: read the watermarked copy and record the purge.
+    row = photo(owner_type='third_party', watermarked=f'{EVENT}/{PHOTO}.jpg')
+    sb = MagicMock()
+    sb.rpc.return_value.execute.return_value.data = []
+    reads = [
+        {'storage_path': 'u/e/b/a.jpg', 'error': 'Object not found'},
+        {'storage_path': 'x', 'detections': [], 'image_bytes': jpeg(400, 300)},
+    ]
+    with patch('apps.ai_photos.services.read_storage_photo', side_effect=reads) as reader:
+        result = services.process_photo('u/e/b/a.jpg', EVENT, ORG, BATCH, sb=sb,
+                                        bib_index=services.BibIndex([]), photo=row)
+
+    assert 'error' not in result
+    assert [c.kwargs['bucket'] for c in reader.call_args_list] == ['race-photos', 'race-photos-watermarked']
+    assert reader.call_args_list[1].args == (f'{EVENT}/{PHOTO}.jpg',)
+    assert rpc_names(sb) == ['photo_set_watermark', 'replace_ai_photo_tags']
+    assert sb.rpc.call_args_list[0].args[1] == {'p_photo_id': PHOTO, 'p_status': 'purged'}
+    sb.storage.from_.return_value.upload.assert_not_called()
+
+
+def test_unreadable_original_of_unwatermarked_third_party_photo_just_fails():
+    result, sb, reader = run(photo(owner_type='third_party'),
+                             read={'storage_path': 'x', 'error': 'Could not decode image'})
+    assert result['error'] == 'Could not decode image'
+    assert reader.call_count == 1
+    sb.rpc.assert_not_called()
 
 
 def test_failed_purge_is_only_logged():
@@ -320,6 +368,16 @@ def test_has_purged_photos_queries_the_prefix():
         assert services.has_purged_photos(EVENT, '/u/e/b/') is True
     assert sb.table.return_value.select.return_value.eq.return_value.is_.return_value.like.call_args.args == \
         ('storage_path', 'u/e/b/%')
+
+
+@pytest.mark.parametrize('prefix', ['', '/'])
+def test_has_purged_photos_at_the_bucket_root_skips_the_path_filter(prefix):
+    sb = MagicMock()
+    query = sb.table.return_value.select.return_value.eq.return_value.is_.return_value
+    query.limit.return_value.execute.return_value.data = [{'id': PHOTO}]
+    with patch('apps.ai_photos.services.get_supabase_client', return_value=sb):
+        assert services.has_purged_photos(EVENT, prefix) is True
+    query.like.assert_not_called()
 
 
 # ── watermark_photos command ────────────────────────────────────

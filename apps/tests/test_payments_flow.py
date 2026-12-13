@@ -1321,6 +1321,27 @@ class TestReconcileCommand:
         sb.rpc.assert_not_called()
         assert payments.update.call_args.args[0]['status'] == 'expired'
 
+    def test_reconcile_audits_photo_unlock_against_its_purchase(self):
+        # CodeRabbit #30: a stale photo_unlock row has no registration,
+        # checkout, order or organizer; its audit row targets the purchase.
+        payments = _table([{
+            'provider_request_id': 'pr-9',
+            'registration_id': None,
+            'merch_checkout_id': None,
+            'merch_order_id': None,
+            'photo_purchase_id': 'purchase-1',
+            'organizer_id': None,
+            'status': 'pending',
+            'created_at': '2026-10-17T00:00:00Z',
+        }])
+        audit = _table()
+        sb = _mock_sb(payments=payments, audit_log=audit)
+        with patch('apps.payments.services.get_sb', return_value=sb), \
+             patch('apps.payments.services.get_payment_request',
+                   return_value={'id': 'pr-9', 'status': 'expired'}):
+            call_command('reconcile_payments')
+        assert audit.insert.call_args.args[0]['target_id'] == 'purchase-1'
+
     def test_reconcile_poll_error_does_not_crash(self):
         payments = self._stale_pending()
         sb = _mock_sb(payments=payments)

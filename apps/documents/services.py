@@ -455,10 +455,7 @@ def encrypt_repc_proof(face: bytes, ic: bytes, event_id: str, registration_id: s
     try:
         bucket.upload(path=ic_path, file=_seal(key, ic, aad), file_options=options)
     except Exception:
-        try:
-            bucket.remove([face_path])
-        except Exception:  # noqa: BLE001 — best-effort rollback; the 099 purge sweeps leftovers
-            logger.warning("repc proof rollback failed for %s", face_path)
+        _remove_orphaned_proof(bucket, face_path)
         raise
 
     result: dict = {"face_path": face_path, "ic_path": ic_path, "ic_number_encrypted": None}
@@ -467,6 +464,25 @@ def encrypt_repc_proof(face: bytes, ic: bytes, event_id: str, registration_id: s
         result["ic_number_encrypted"] = _seal(
             ikey, ic_number.encode("utf-8"), _user_aad(registration_id, "repc_ic_number")).decode()
     return result
+
+
+PROOF_ROLLBACK_ATTEMPTS = 3
+
+
+def _remove_orphaned_proof(bucket, path: str) -> None:
+    """
+    Roll back an uploaded face proof after the IC upload failed. No
+    collection row will ever name this object, so the 099 purge (which
+    deletes the paths stored on collections) can't find it: retry, and if
+    it still survives, log the exact path at error level for manual removal.
+    """
+    for attempt in range(1, PROOF_ROLLBACK_ATTEMPTS + 1):
+        try:
+            bucket.remove([path])
+            return
+        except Exception:  # noqa: BLE001 — storage client raises its own types; retried below
+            logger.warning("repc proof rollback attempt %d failed for %s", attempt, path)
+    logger.error("repc proof rollback gave up; orphaned object in %s: %s", REPC_PROOF_BUCKET, path)
 
 
 def is_safe_repc_proof_path(path, registration_id: str) -> bool:

@@ -44,6 +44,11 @@ _PASSPORT_RE = r"^[A-Za-z0-9]{5,15}$"
 _BANK_ACCOUNT_RE = r"^[0-9]{6,25}$"
 
 
+def _canonical_uuid(value) -> str:
+    """'11111111111111111111111111111111' → '11111111-1111-...'; call after _is_uuid."""
+    return str(uuid.UUID(str(value)))
+
+
 def _is_uuid(value) -> bool:
     try:
         uuid.UUID(str(value))
@@ -335,6 +340,9 @@ def repc_proof_encrypt_view(request):
         return Response({"error": "event_id, registration_id, face and ic are required"}, status=400)
     if not _is_uuid(event_id) or not _is_uuid(registration_id):
         return Response({"error": "event_id and registration_id must be UUIDs"}, status=400)
+    # Hyphenated lowercase form: paths are built from these and later
+    # checked by is_safe_repc_proof_path, which only accepts that form.
+    event_id, registration_id = _canonical_uuid(event_id), _canonical_uuid(registration_id)
 
     ic_number = request.data.get("ic_number") or None
     if ic_number is not None:
@@ -355,8 +363,7 @@ def repc_proof_encrypt_view(request):
         return error
 
     try:
-        result = encrypt_repc_proof(face_bytes, ic_bytes, str(event_id).lower(),
-                                    str(registration_id).lower(), ic_number)
+        result = encrypt_repc_proof(face_bytes, ic_bytes, event_id, registration_id, ic_number)
     except Exception:
         logger.exception("encrypt_repc_proof failed for registration %s", registration_id)
         return Response({"error": "Could not store the photos. Please try again."}, status=500)
@@ -378,10 +385,13 @@ def repc_proof_view_view(request):
     path = data.get("path")
     if not registration_id or not path:
         return Response({"error": "registration_id and path are required"}, status=400)
-    if not _is_uuid(registration_id) or not is_safe_repc_proof_path(path, registration_id):
+    if not _is_uuid(registration_id):
+        return Response({"error": "Forbidden"}, status=403)
+    registration_id = _canonical_uuid(registration_id)
+    if not is_safe_repc_proof_path(path, registration_id):
         return Response({"error": "Forbidden"}, status=403)
     try:
-        image = decrypt_repc_proof(path, str(registration_id).lower())
+        image = decrypt_repc_proof(path, registration_id)
     except ValueError:
         logger.warning("repc proof decrypt failed for %s", path)
         return Response({"error": "Proof could not be read"}, status=422)
@@ -408,7 +418,10 @@ def repc_proof_delete_view(request):
     paths = data.get("paths")
     if not registration_id or not isinstance(paths, list) or not paths or len(paths) > 2:
         return Response({"error": "registration_id and 1-2 paths are required"}, status=400)
-    if not _is_uuid(registration_id) or not all(is_safe_repc_proof_path(p, registration_id) for p in paths):
+    if not _is_uuid(registration_id):
+        return Response({"error": "Forbidden"}, status=403)
+    registration_id = _canonical_uuid(registration_id)
+    if not all(is_safe_repc_proof_path(p, registration_id) for p in paths):
         return Response({"error": "Forbidden"}, status=403)
     try:
         delete_repc_proofs(paths)

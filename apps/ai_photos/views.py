@@ -23,30 +23,30 @@ OWNER_TYPES = ('organizer', 'pelikat', 'third_party')
 OWNER_FIELD_LIMITS = {'name': 60, 'contact_url': 300, 'contact_note': 280}
 
 
-class BadOwner(ValueError):
-    pass
+BAD_OWNER_TYPE = f"owner.type must be one of {', '.join(OWNER_TYPES)}"
 
 
-def parse_owner(data) -> dict | None:
+def parse_owner(data) -> tuple[dict | None, str | None]:
     """
     Shape check for the optional `owner` object (Track 5). The database
     (enqueue_photo_batch / photo_normalize_owner) is the authority on the
     rules; this only keeps malformed input from reaching it.
+    Returns (owner, None), or (None, a fixed error message).
     """
     owner = data.get('owner')
     if owner is None:
-        return None
+        return None, None
     if not isinstance(owner, dict) or owner.get('type') not in OWNER_TYPES:
-        raise BadOwner(f"owner.type must be one of {', '.join(OWNER_TYPES)}")
+        return None, BAD_OWNER_TYPE
     parsed = {'type': owner['type']}
     for field, limit in OWNER_FIELD_LIMITS.items():
         value = owner.get(field)
         if value is None:
             continue
         if not isinstance(value, str) or len(value) > limit:
-            raise BadOwner(f'owner.{field} must be text of at most {limit} characters')
+            return None, f'owner.{field} must be text of at most {limit} characters'
         parsed[field] = value
-    return parsed
+    return parsed, None
 
 
 def is_uuid(value) -> bool:
@@ -178,10 +178,9 @@ def process_photos(request):
     if not isinstance(paths, list) or not paths or not all(isinstance(path, str) for path in paths):
         return Response({'error': 'storage_paths must be a non-empty list of paths'}, status=400)
 
-    try:
-        owner = parse_owner(data)
-    except BadOwner as exc:
-        return Response({'error': str(exc)}, status=400)
+    owner, owner_error = parse_owner(data)
+    if owner_error:
+        return Response({'error': owner_error}, status=400)
 
     try:
         batch = enqueue_batch(
@@ -234,10 +233,9 @@ def process_photo_prefix(request):
     if bucket != RACE_PHOTOS_BUCKET:
         return Response({'error': f'Only the {RACE_PHOTOS_BUCKET} bucket can be processed'}, status=400)
 
-    try:
-        owner = parse_owner(data)
-    except BadOwner as exc:
-        return Response({'error': str(exc)}, status=400)
+    owner, owner_error = parse_owner(data)
+    if owner_error:
+        return Response({'error': owner_error}, status=400)
 
     try:
         batch = enqueue_prefix(

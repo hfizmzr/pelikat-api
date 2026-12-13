@@ -1305,6 +1305,7 @@ def reconcile_stale_payments() -> dict:
                 'target_id': (payment.get('registration_id')
                               or payment.get('merch_checkout_id')
                               or payment.get('merch_order_id')
+                              or payment.get('photo_purchase_id')
                               or payment.get('organizer_id')),
                 'metadata': {
                     'provider_request_id': provider_request_id,

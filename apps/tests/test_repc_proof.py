@@ -226,3 +226,73 @@ class TestRepcProofThrottle:
         assert _upload().status_code == 429
         other_event = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
         assert _upload(event_id=other_event).status_code == 201
+
+    def test_extra_identity_fields_do_not_reset_the_budget(self, store, monkeypatch, settings):
+        # CodeRabbit #30: uploads key on event_id only, so a user_id field
+        # can't buy a fresh budget for the same event.
+        rates = dict(settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"], repc_proof_upload="1/hour")
+        monkeypatch.setattr("rest_framework.throttling.SimpleRateThrottle.THROTTLE_RATES", rates)
+        assert _upload().status_code == 201
+        assert _upload(user_id="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee").status_code == 429
+
+    def test_view_budget_is_per_registration(self, store, monkeypatch, settings):
+        paths = _upload().json()
+        rates = dict(settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"], repc_proof_view="1/hour")
+        monkeypatch.setattr("rest_framework.throttling.SimpleRateThrottle.THROTTLE_RATES", rates)
+        body = {"registration_id": REG, "path": paths["face_path"]}
+        assert _post_json("/ai/documents/repc-proof/view", body).status_code == 200
+        assert _post_json("/ai/documents/repc-proof/view", {**body, "event_id": EVENT}).status_code == 429
+
+
+@pytest.mark.security
+class TestRepcProofHardening:
+    """CodeRabbit review of pelikat-api #30."""
+
+    def test_unhyphenated_ids_are_stored_in_canonical_form(self, store):
+        r = _upload(event_id=EVENT.replace("-", ""), registration_id=REG.replace("-", "").upper())
+        assert r.status_code == 201
+        paths = r.json()
+        assert paths["face_path"].startswith(f"{EVENT}/{REG}/")
+        view = _post_json("/ai/documents/repc-proof/view",
+                          {"registration_id": REG.replace("-", ""), "path": paths["face_path"]})
+        assert view.status_code == 200
+        delete = _post_json("/ai/documents/repc-proof/delete",
+                            {"registration_id": REG.upper(), "paths": [paths["face_path"], paths["ic_path"]]})
+        assert delete.status_code == 200
+        assert store == {}
+
+    def _failing_ic(self, remove_failures):
+        sb = services.get_supabase_client()
+        bucket = sb.storage.from_("repc-proxy-proofs")
+        upload, remove = bucket.upload.side_effect, bucket.remove.side_effect
+        calls = {"remove": 0}
+
+        def flaky_upload(path, file, file_options=None):
+            if path.endswith("-ic.enc"):
+                raise RuntimeError("storage down")
+            return upload(path, file, file_options)
+
+        def flaky_remove(paths):
+            calls["remove"] += 1
+            if calls["remove"] <= remove_failures:
+                raise RuntimeError("remove failed")
+            return remove(paths)
+
+        bucket.upload.side_effect = flaky_upload
+        bucket.remove.side_effect = flaky_remove
+        return calls
+
+    def test_rollback_retries_a_failed_remove(self, store):
+        calls = self._failing_ic(remove_failures=2)
+        assert _upload().status_code == 500
+        assert calls["remove"] == 3
+        assert store == {}
+
+    def test_rollback_that_never_succeeds_logs_the_orphan(self, store, caplog):
+        calls = self._failing_ic(remove_failures=99)
+        with caplog.at_level("ERROR", logger="apps.documents.services"):
+            assert _upload().status_code == 500
+        assert calls["remove"] == services.PROOF_ROLLBACK_ATTEMPTS
+        [orphan] = list(store)
+        assert orphan.endswith("-face.enc")
+        assert any(orphan in record.getMessage() for record in caplog.records if record.levelname == "ERROR")
