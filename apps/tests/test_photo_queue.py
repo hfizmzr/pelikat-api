@@ -82,6 +82,7 @@ def test_process_maps_empty_batch_db_error_to_400():
 
 def test_process_prefix_with_no_photos_is_400():
     with patch('apps.ai_photos.services.list_storage_image_paths', return_value=[]), \
+         patch('apps.ai_photos.services.has_purged_photos', return_value=False), \
          patch('apps.ai_photos.services.enqueue_batch') as enqueue:
         res = post(views.process_photo_prefix, {
             'batch_id': BATCH, 'event_id': EVENT, 'organizer_id': ORG, 'prefix': 'u/e',

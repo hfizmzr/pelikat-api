@@ -285,7 +285,8 @@ def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[in
 
 def _server_amount(sb, order_type: str, registration_id: str | None,
                    merch_order_id: str | None,
-                   merch_checkout_id: str | None = None) -> float | None:
+                   merch_checkout_id: str | None = None,
+                   photo_purchase_id: str | None = None) -> float | None:
     """Read the authoritative amount server-side; None = no server price source."""
     if order_type == 'registration' and registration_id:
         reg = (sb.table('registrations').select('category_id')
@@ -321,6 +322,22 @@ def _server_amount(sb, order_type: str, registration_id: str | None,
         for o in live:
             total += Decimal(str(o.get('delivery_fee') or 0))
         return float(total)
+    if order_type == 'photo_unlock' and photo_purchase_id:
+        # 100: the amount photo_create_purchase priced and stored. Only a
+        # pending purchase that hasn't expired can start a payment.
+        rows = (sb.table('photo_purchases').select('amount,status,expires_at')
+                .eq('id', photo_purchase_id).limit(1).execute()).data or []
+        if not rows or rows[0].get('status') != 'pending':
+            return None
+        try:
+            expires = datetime.fromisoformat(str(rows[0].get('expires_at')))
+        except (ValueError, TypeError):
+            return None
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=UTC)
+        if expires <= datetime.now(UTC):
+            return None
+        return float(Decimal(str(rows[0]['amount'])))
     return None
 
 
@@ -362,12 +379,13 @@ SENTINEL_METADATA_KEY = 'metadata[pelikat_order]'
 
 
 def _split_target(registration_id, merch_order_id, organizer_id,
-                  merch_checkout_id=None):
+                  merch_checkout_id=None, photo_purchase_id=None):
     """The one target-scoped column/value pair for this order (the same
     keys claim_payment_slot serializes on)."""
     for column, value in (('registration_id', registration_id),
                           ('merch_order_id', merch_order_id),
                           ('merch_checkout_id', merch_checkout_id),
+                          ('photo_purchase_id', photo_purchase_id),
                           ('organizer_id', organizer_id)):
         if value:
             return column, value
@@ -377,7 +395,8 @@ def _split_target(registration_id, merch_order_id, organizer_id,
 def _recover_abandoned_sentinel(sb, *, order_type, registration_id,
                                 merch_order_id, organizer_id,
                                 amount, currency,
-                                merch_checkout_id=None) -> tuple[int, dict] | None:
+                                merch_checkout_id=None,
+                                photo_purchase_id=None) -> tuple[int, dict] | None:
     """063/064 in_progress-branch recovery (PR#23 CodeRabbit Major).
 
     Ordered per the 064 runbook:
@@ -400,7 +419,8 @@ def _recover_abandoned_sentinel(sb, *, order_type, registration_id,
     never adopted (no cross-tenant leakage).
     """
     column, value = _split_target(registration_id, merch_order_id,
-                                  organizer_id, merch_checkout_id)
+                                  organizer_id, merch_checkout_id,
+                                  photo_purchase_id)
     if column is None:
         return None
     target = str(value)
@@ -645,15 +665,25 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
     registration_id = data.get('registration_id')
     merch_order_id = data.get('merch_order_id')
     merch_checkout_id = data.get('merch_checkout_id')
+    photo_purchase_id = data.get('photo_purchase_id')
     organizer_id = data.get('organizer_id')
     runner_id = data.get('runner_id')
+    if order_type == 'photo_unlock':
+        # 100: the purchase is the only target. confirm_payment sets the
+        # organizer (organizer pool) from the purchase itself, never from
+        # the caller.
+        if not photo_purchase_id:
+            return 422, {'error': 'photo_purchase_id is required'}
+        registration_id = merch_order_id = merch_checkout_id = organizer_id = None
+    else:
+        photo_purchase_id = None
 
     sb = get_sb()
 
-    # Amount authority is always server-side: registration/merch derive it
-    # from the DB price sources and the caller's number is ignored entirely.
+    # Amount authority is always server-side: registration/merch/photo
+    # derive it from DB price sources; the caller's number is ignored.
     amount = _server_amount(sb, order_type, registration_id, merch_order_id,
-                            merch_checkout_id)
+                            merch_checkout_id, photo_purchase_id)
     if amount is None or amount <= 0:
         return 422, {'error': 'Invalid amount'}
 
@@ -673,6 +703,7 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
         'p_amount': f'{amount:.2f}',
         'p_currency': currency,
         'p_merch_checkout_id': merch_checkout_id,
+        'p_photo_purchase_id': photo_purchase_id,
     }).execute()
     claim_rows = claim_result.data if isinstance(claim_result.data, list) else []
     claim_row = claim_rows[0] if claim_rows else None
@@ -686,7 +717,8 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
             sb, order_type=order_type, registration_id=registration_id,
             merch_order_id=merch_order_id, organizer_id=organizer_id,
             amount=amount, currency=currency,
-            merch_checkout_id=merch_checkout_id)
+            merch_checkout_id=merch_checkout_id,
+            photo_purchase_id=photo_purchase_id)
         if isinstance(recovery, tuple):
             return recovery  # adopted a pending/completed orphan PR
         if recovery is _RECOVERY_RETRY:
@@ -797,7 +829,8 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
     for i, method in enumerate(payment_methods):
         payload[f'payment_methods[{i}]'] = method
 
-    reference_number = registration_id or merch_order_id or merch_checkout_id
+    reference_number = (registration_id or merch_order_id or merch_checkout_id
+                        or photo_purchase_id)
     if reference_number:
         payload['reference_number'] = str(reference_number)
     # Recovery scope key: one metadata pair naming order_type + target id,
@@ -806,7 +839,7 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
     # all). Non-secret, well within HitPay's metadata limits (≤50 keys/
     # ≤500-char values).
     _scope_target = (registration_id or merch_order_id or merch_checkout_id
-                     or organizer_id)
+                     or photo_purchase_id or organizer_id)
     if _scope_target:
         payload[SENTINEL_METADATA_KEY] = f'{order_type}:{_scope_target}'
     if data.get('phone'):
@@ -901,8 +934,8 @@ def _status_poll_finished(pr_id: str) -> None:
 
 def get_payment_status(reference_number: str) -> tuple[int, dict]:
     """Latest payment row for a reference number (the same
-    registration_id, merch_order_id or merch_checkout_id the PR's
-    reference_number carries). Child settlement rows of a checkout
+    registration_id, merch_order_id, merch_checkout_id or photo_purchase_id
+    the PR's reference_number carries). Child settlement rows of a checkout
     (098, parent_payment_id set) share merch_order_id but are never the
     HitPay anchor, so they are excluded."""
     sb = get_sb()
@@ -910,7 +943,8 @@ def get_payment_status(reference_number: str) -> tuple[int, dict]:
               .select('status,payment_rail,provider_request_id')
               .or_(f'registration_id.eq.{reference_number},'
                    f'merch_order_id.eq.{reference_number},'
-                   f'merch_checkout_id.eq.{reference_number}')
+                   f'merch_checkout_id.eq.{reference_number},'
+                   f'photo_purchase_id.eq.{reference_number}')
               .is_('parent_payment_id', 'null')
               .order('created_at', desc=True)
               .limit(1)

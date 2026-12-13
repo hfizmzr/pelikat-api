@@ -56,7 +56,7 @@ def hitpay_webhook_view(request):
 def payment_status_view(request):
     """
     GET /payments/status?reference_number=<registration_id | merch_order_id |
-        merch_checkout_id>  (internal-key)
+        merch_checkout_id | photo_purchase_id>  (internal-key)
     """
     reference_number = request.query_params.get('reference_number')
     if not reference_number:

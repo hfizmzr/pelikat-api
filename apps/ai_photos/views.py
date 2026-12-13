@@ -19,6 +19,34 @@ from .services import (
 )
 
 BATCH_ID_FIELDS = ('batch_id', 'event_id', 'organizer_id')
+OWNER_TYPES = ('organizer', 'pelikat', 'third_party')
+OWNER_FIELD_LIMITS = {'name': 60, 'contact_url': 300, 'contact_note': 280}
+
+
+class BadOwner(ValueError):
+    pass
+
+
+def parse_owner(data) -> dict | None:
+    """
+    Shape check for the optional `owner` object (Track 5). The database
+    (enqueue_photo_batch / photo_normalize_owner) is the authority on the
+    rules; this only keeps malformed input from reaching it.
+    """
+    owner = data.get('owner')
+    if owner is None:
+        return None
+    if not isinstance(owner, dict) or owner.get('type') not in OWNER_TYPES:
+        raise BadOwner(f"owner.type must be one of {', '.join(OWNER_TYPES)}")
+    parsed = {'type': owner['type']}
+    for field, limit in OWNER_FIELD_LIMITS.items():
+        value = owner.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or len(value) > limit:
+            raise BadOwner(f'owner.{field} must be text of at most {limit} characters')
+        parsed[field] = value
+    return parsed
 
 
 def is_uuid(value) -> bool:
@@ -34,10 +62,13 @@ def missing_batch_ids(data) -> list[str]:
 
 
 def enqueue_error_response(exc: Exception) -> Response:
-    # enqueue_photo_batch raises 22023 for an empty path list. Fixed text:
-    # never echo database / library messages to the caller.
-    if isinstance(exc, APIError) and exc.code == '22023':
-        return Response({'error': 'No photos to process.'}, status=400)
+    # enqueue_photo_batch raises 22023 for invalid input (empty path list,
+    # owner rules) and 42501 for a Pelikat owner without an admin uploader.
+    # Those messages are our own fixed texts; anything else is re-raised
+    # so database / library messages never reach the caller.
+    if isinstance(exc, APIError) and exc.code in ('22023', '42501'):
+        status = 403 if exc.code == '42501' else 400
+        return Response({'error': exc.message or 'Invalid photo batch.'}, status=status)
     raise exc
 
 
@@ -130,7 +161,9 @@ def process_photos(request):
         "event_id": "uuid",
         "organizer_id": "uuid",
         "created_by": "uuid (optional)",
-        "storage_paths": ["user_id/event_id/batch_id/img001.jpg", ...]
+        "storage_paths": ["user_id/event_id/batch_id/img001.jpg", ...],
+        "owner": {"type": "organizer|pelikat|third_party", "name": "...",
+                  "contact_url": "https://...", "contact_note": "..."}  (optional)
     }
 
     Response (202): the photo_batches row
@@ -146,12 +179,18 @@ def process_photos(request):
         return Response({'error': 'storage_paths must be a non-empty list of paths'}, status=400)
 
     try:
+        owner = parse_owner(data)
+    except BadOwner as exc:
+        return Response({'error': str(exc)}, status=400)
+
+    try:
         batch = enqueue_batch(
             batch_id=data['batch_id'],
             event_id=data['event_id'],
             organizer_id=data['organizer_id'],
             storage_paths=paths,
             created_by=data.get('created_by') if is_uuid(data.get('created_by')) else None,
+            **({'owner': owner} if owner else {}),
         )
     except APIError as exc:
         return enqueue_error_response(exc)
@@ -196,6 +235,11 @@ def process_photo_prefix(request):
         return Response({'error': f'Only the {RACE_PHOTOS_BUCKET} bucket can be processed'}, status=400)
 
     try:
+        owner = parse_owner(data)
+    except BadOwner as exc:
+        return Response({'error': str(exc)}, status=400)
+
+    try:
         batch = enqueue_prefix(
             batch_id=data['batch_id'],
             event_id=data['event_id'],
@@ -203,6 +247,7 @@ def process_photo_prefix(request):
             bucket=bucket,
             prefix=prefix,
             created_by=data.get('created_by') if is_uuid(data.get('created_by')) else None,
+            owner=owner,
         )
     except NoPhotosFound:
         return Response({'error': 'No photos found in that upload folder.'}, status=400)
