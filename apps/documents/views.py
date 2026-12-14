@@ -50,8 +50,10 @@ def _canonical_uuid(value) -> str:
 
 
 def _is_uuid(value) -> bool:
+    if not isinstance(value, str):
+        return False
     try:
-        uuid.UUID(str(value))
+        uuid.UUID(value)
     except (ValueError, AttributeError):
         return False
     return True

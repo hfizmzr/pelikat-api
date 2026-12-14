@@ -393,6 +393,11 @@ class TestThrottleKeyGuard:
         assert bank_key(dotted) == bank_key(compact_upper) == f"throttle_bank_encrypt_{dotted}"
         assert bank_key(other) != bank_key(dotted)
 
+    def test_non_string_uuid_is_rejected(self):
+        from apps.documents.views import _is_uuid
+        assert _is_uuid(11111111111111111111111111111111) is False
+        assert _is_uuid("11111111-1111-4111-8111-111111111111") is True
+
 
 @pytest.mark.security
 class TestMiddlewareFailClosed:
