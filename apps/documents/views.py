@@ -9,18 +9,25 @@ import logging
 import re
 import uuid
 
+from django.http import HttpResponse
 from rest_framework.decorators import api_view, parser_classes, throttle_classes
 from rest_framework.response import Response
 
 from .nric import NRIC_RE, validate_nric
 from .parsers import BoundedMultiPartParser
 from .services import (
+    MAX_PROOF_BYTES,
     MAX_UPLOAD_BYTES,
     _encrypt_ic_number,
     assert_image_dimensions,
+    decrypt_repc_proof,
     delete_document,
+    delete_repc_proofs,
+    encrypt_bank_account,
     encrypt_document,
+    encrypt_repc_proof,
     is_safe_document_path,
+    is_safe_repc_proof_path,
     sniff_image_mime,
     validate_document,
 )
@@ -34,11 +41,19 @@ logger = logging.getLogger(__name__)
 # UserScopedRateThrottle already keys per user id / forwarded client IP.
 _THROTTLES = [UserScopedRateThrottle]
 _PASSPORT_RE = r"^[A-Za-z0-9]{5,15}$"
+_BANK_ACCOUNT_RE = r"^[0-9]{6,25}$"
+
+
+def _canonical_uuid(value) -> str:
+    """'11111111111111111111111111111111' → '11111111-1111-...'; call after _is_uuid."""
+    return str(uuid.UUID(str(value)))
 
 
 def _is_uuid(value) -> bool:
+    if not isinstance(value, str):
+        return False
     try:
-        uuid.UUID(str(value))
+        uuid.UUID(value)
     except (ValueError, AttributeError):
         return False
     return True
@@ -216,6 +231,37 @@ def encrypt_ic_view(request):
 
 @api_view(["POST"])
 @throttle_classes(_THROTTLES)
+def encrypt_bank_view(request):
+    """
+    POST /ai/documents/encrypt-bank (JSON)
+
+      {"account_number": "123456789012", "organizer_id": uuid}
+
+    201 -> {"status": "ok", "bank_account_no_encrypted": v2 envelope JSON string}
+    """
+    data = request.data if isinstance(request.data, dict) else {}
+    account_number = data.get("account_number")
+    organizer_id = data.get("organizer_id")
+
+    if not account_number or not organizer_id:
+        return Response({"error": "account_number and organizer_id are required"}, status=400)
+    if not _is_uuid(organizer_id):
+        return Response({"error": "organizer_id must be a UUID"}, status=400)
+    if not isinstance(account_number, str):
+        return Response({"error": "account_number must be a string"}, status=422)
+
+    normalized = re.sub(r"[\s-]+", "", account_number.strip())
+    if not re.fullmatch(_BANK_ACCOUNT_RE, normalized):
+        return Response({"error": "Bank account number must be 6 to 25 digits"}, status=422)
+
+    return Response({
+        "status": "ok",
+        "bank_account_no_encrypted": encrypt_bank_account(normalized, str(organizer_id)),
+    }, status=201)
+
+
+@api_view(["POST"])
+@throttle_classes(_THROTTLES)
 def delete_view(request):
     """
     POST /ai/documents/delete (JSON)
@@ -246,3 +292,143 @@ def delete_view(request):
         return Response(
             {"error": "Could not delete the document. Please try again later."},
             status=500)
+
+
+# ── REPC representative proof (Track 4) ──────────────────────────────
+
+
+def _read_proof_photo(uploaded) -> tuple[bytes | None, Response | None]:
+    """Capped read + mime/dimension checks. No OCR: a counter photo of an
+    IC must not be rejected for blur — staff are looking at the person."""
+    parts: list[bytes] = []
+    total = 0
+    while True:
+        chunk = uploaded.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_PROOF_BYTES:
+            return None, Response({"error": "Each photo must be 4MB or smaller."}, status=413)
+        parts.append(chunk)
+    data = b"".join(parts)
+    if not sniff_image_mime(data):
+        return None, Response({"error": "Photos must be JPEG, PNG or WebP."}, status=415)
+    try:
+        assert_image_dimensions(data)
+    except ValueError:
+        return None, Response({"error": "Photo is too large or unreadable."}, status=413)
+    return data, None
+
+
+@api_view(["POST"])
+@parser_classes([BoundedMultiPartParser])
+@throttle_classes(_THROTTLES)
+def repc_proof_encrypt_view(request):
+    """
+    POST /ai/documents/repc-proof/encrypt (multipart/form-data)
+
+      event_id, registration_id: uuids (storage path is built from these)
+      face, ic:                  image files (JPEG/PNG/WebP, max 4MB each)
+      [ic_number]:               optional NRIC or passport number
+
+    201 → {"status": "ok", "face_path", "ic_path",
+           "ic_number_encrypted": v2 envelope JSON string | null}
+    """
+    event_id = request.data.get("event_id")
+    registration_id = request.data.get("registration_id")
+    face = request.FILES.get("face")
+    ic = request.FILES.get("ic")
+    if not event_id or not registration_id or not face or not ic:
+        return Response({"error": "event_id, registration_id, face and ic are required"}, status=400)
+    if not _is_uuid(event_id) or not _is_uuid(registration_id):
+        return Response({"error": "event_id and registration_id must be UUIDs"}, status=400)
+    # Hyphenated lowercase form: paths are built from these and later
+    # checked by is_safe_repc_proof_path, which only accepts that form.
+    event_id, registration_id = _canonical_uuid(event_id), _canonical_uuid(registration_id)
+
+    ic_number = request.data.get("ic_number") or None
+    if ic_number is not None:
+        if not isinstance(ic_number, str):
+            return Response({"error": "ic_number must be a string"}, status=422)
+        ic_number = re.sub(r"[\s]+", "", ic_number).upper()
+        if NRIC_RE.fullmatch(ic_number):
+            if not validate_nric(ic_number)["valid"]:
+                return Response({"error": "Enter a valid IC number"}, status=422)
+        elif not re.fullmatch(_PASSPORT_RE, ic_number):
+            return Response({"error": "Enter a valid IC or passport number"}, status=422)
+
+    face_bytes, error = _read_proof_photo(face)
+    if error:
+        return error
+    ic_bytes, error = _read_proof_photo(ic)
+    if error:
+        return error
+
+    try:
+        result = encrypt_repc_proof(face_bytes, ic_bytes, event_id, registration_id, ic_number)
+    except Exception:
+        logger.exception("encrypt_repc_proof failed for registration %s", registration_id)
+        return Response({"error": "Could not store the photos. Please try again."}, status=500)
+
+    return Response({"status": "ok", **result}, status=201)
+
+
+@api_view(["POST"])
+@throttle_classes(_THROTTLES)
+def repc_proof_view_view(request):
+    """
+    POST /ai/documents/repc-proof/view (JSON) {"registration_id", "path"}
+
+    200 → decrypted image bytes (sniffed content type, no-store). Only the
+    pelikat-web proof viewer calls this, after its own owner/admin check.
+    """
+    data = request.data if isinstance(request.data, dict) else {}
+    registration_id = data.get("registration_id")
+    path = data.get("path")
+    if not registration_id or not path:
+        return Response({"error": "registration_id and path are required"}, status=400)
+    if not _is_uuid(registration_id):
+        return Response({"error": "Forbidden"}, status=403)
+    registration_id = _canonical_uuid(registration_id)
+    if not is_safe_repc_proof_path(path, registration_id):
+        return Response({"error": "Forbidden"}, status=403)
+    try:
+        image = decrypt_repc_proof(path, registration_id)
+    except ValueError:
+        logger.warning("repc proof decrypt failed for %s", path)
+        return Response({"error": "Proof could not be read"}, status=422)
+    except Exception:  # noqa: BLE001 — storage client raises its own types for a missing object
+        logger.info("repc proof not found: %s", path)
+        return Response({"error": "Proof not found"}, status=404)
+
+    response = HttpResponse(image, content_type=sniff_image_mime(image) or "application/octet-stream")
+    response["Cache-Control"] = "no-store"
+    return response
+
+
+@api_view(["POST"])
+@throttle_classes(_THROTTLES)
+def repc_proof_delete_view(request):
+    """
+    POST /ai/documents/repc-proof/delete (JSON) {"registration_id", "paths": [...]}
+
+    Rollback when the check-in fails after the upload. Every path must
+    belong to the given registration.
+    """
+    data = request.data if isinstance(request.data, dict) else {}
+    registration_id = data.get("registration_id")
+    paths = data.get("paths")
+    if not registration_id or not isinstance(paths, list) or not paths or len(paths) > 2:
+        return Response({"error": "registration_id and 1-2 paths are required"}, status=400)
+    if not _is_uuid(registration_id):
+        return Response({"error": "Forbidden"}, status=403)
+    registration_id = _canonical_uuid(registration_id)
+    if not all(is_safe_repc_proof_path(p, registration_id) for p in paths):
+        return Response({"error": "Forbidden"}, status=403)
+    try:
+        delete_repc_proofs(paths)
+    except Exception:
+        logger.exception("repc proof delete failed for registration %s", registration_id)
+        return Response({"error": "Could not delete the photos"}, status=502)
+    return Response({"status": "ok"}, status=200)
+

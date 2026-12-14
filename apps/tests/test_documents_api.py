@@ -375,6 +375,29 @@ class TestThrottleKeyGuard:
         key = self._key({"user_id": "body-uid"}, headers={"X-User-Id": "hdr-uid"})
         assert key == "throttle_ic_doc_upload_body-uid", key
 
+    def test_uuid_identities_are_canonicalized(self):
+        from types import SimpleNamespace
+        dotted = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        compact_upper = "DDDDDDDDDDDD4DDD8DDDDDDDDDDDDDDD"
+        other = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+        def bank_key(org_id):
+            req = SimpleNamespace(
+                data={"organizer_id": org_id},
+                headers={},
+                META={"REMOTE_ADDR": "10.0.0.1"},
+                resolver_match=SimpleNamespace(url_name="documents_encrypt_bank"),
+            )
+            return UserScopedRateThrottle().get_cache_key(req, None)
+
+        assert bank_key(dotted) == bank_key(compact_upper) == f"throttle_bank_encrypt_{dotted}"
+        assert bank_key(other) != bank_key(dotted)
+
+    def test_non_string_uuid_is_rejected(self):
+        from apps.documents.views import _is_uuid
+        assert _is_uuid(11111111111111111111111111111111) is False
+        assert _is_uuid("11111111-1111-4111-8111-111111111111") is True
+
 
 @pytest.mark.security
 class TestMiddlewareFailClosed:
@@ -471,3 +494,54 @@ class TestThrottleScopes:
                   "user_id": USER},
             **_h())
         assert r.status_code == 201, r.status_code
+
+
+@pytest.mark.security
+class TestEncryptBankEndpoint:
+    """Track 1: /ai/documents/encrypt-bank AES-256-GCM bank account encryption."""
+
+    def test_encrypt_bank_valid(self):
+        r = Client().post(
+            "/ai/documents/encrypt-bank",
+            data=json.dumps({"account_number": "1234-5678-9012", "organizer_id": USER}),
+            content_type="application/json", **_h(),
+        )
+        assert r.status_code == 201
+        body = r.json()
+        assert body["status"] == "ok"
+        assert services.decrypt_bank_account(body["bank_account_no_encrypted"], USER) == "123456789012"
+
+    def test_encrypt_bank_missing_or_invalid_inputs(self):
+        for payload, code in [
+            ({}, 400),
+            ({"account_number": "123456", "organizer_id": "not-uuid"}, 400),
+            ({"account_number": 123456, "organizer_id": USER}, 422),
+            ({"account_number": "123", "organizer_id": USER}, 422),
+            ({"account_number": "abc12345", "organizer_id": USER}, 422),
+        ]:
+            r = Client().post(
+                "/ai/documents/encrypt-bank",
+                data=json.dumps(payload),
+                content_type="application/json", **_h(),
+            )
+            assert r.status_code == code, payload
+
+    def test_bank_budget_is_per_organizer(self, monkeypatch, settings):
+        # CodeRabbit #30: organizers behind the BFF no longer share the
+        # 10/hour IC upload budget; each organizer gets its own counter.
+        cache.clear()
+        rates = dict(settings.REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"], bank_encrypt="1/hour", ic_doc_upload="1/hour")
+        monkeypatch.setattr("rest_framework.throttling.SimpleRateThrottle.THROTTLE_RATES", rates)
+
+        def post(organizer_id):
+            return Client().post(
+                "/ai/documents/encrypt-bank",
+                data=json.dumps({"account_number": "123456789012", "organizer_id": organizer_id}),
+                content_type="application/json", **_h(),
+            ).status_code
+
+        other = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        assert post(USER) == 201
+        assert post(other) == 201
+        assert post(USER) == 429
+        cache.clear()

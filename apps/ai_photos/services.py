@@ -7,6 +7,11 @@ mobile ONNX) for OCR on cropped regions.
 Batches are queued in photo_batches / photo_batch_items (migration 087)
 and processed one photo at a time by `manage.py run_photo_worker`, so no
 HTTP request waits on the models.
+
+Since migration 100 (Track 5) every photo also gets a watermarked copy:
+bibs are read on the clean original, then the owner's name is tiled over a
+downscaled derivative that goes to race-photos-watermarked. That copy is
+the only version runners can read.
 """
 
 import logging
@@ -15,11 +20,14 @@ import time
 from pelikat.supabase import get_sb as get_supabase_client
 
 from .reader import read_bibs_from_bytes
+from .watermark import render_watermark
 
 logger = logging.getLogger(__name__)
 
-# The only bucket the queue reads from (process_photo -> read_storage_photo).
+# Clean originals (private; organizer uploads). The queue reads bibs here.
 RACE_PHOTOS_BUCKET = 'race-photos'
+# Watermarked derivatives (migration 100): what runners see and download free.
+WATERMARKED_BUCKET = 'race-photos-watermarked'
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp')
 STORAGE_LIST_PAGE_SIZE = 1000
 REGISTRATION_PAGE_SIZE = 1000
@@ -35,6 +43,12 @@ class NoPhotosFound(Exception):
     """A reprocess prefix contained no images."""
 
 
+def _is_storage_not_found(exc: Exception) -> bool:
+    status_code = getattr(exc, 'status_code', None)
+    msg = str(exc).lower()
+    return status_code == 404 or 'not found' in msg or '404' in msg
+
+
 def read_storage_photo(
     storage_path: str,
     *,
@@ -42,17 +56,28 @@ def read_storage_photo(
     bib_regex: str | None = None,
     bib_format: str | None = None,
     sb=None,
+    keep_bytes: bool = False,
 ) -> dict:
     """
     Download a photo from Supabase Storage and read bib candidates.
 
-    This deliberately does not write photo_tags yet. Tag persistence can be
-    added once the Supabase table structure is finalized.
+    Does not write photo_tags (process_photo does). keep_bytes=True leaves
+    the downloaded file in result['image_bytes'] so the worker can
+    watermark it without a second download.
     """
     sb = sb or get_supabase_client()
 
     try:
         image_bytes = sb.storage.from_(bucket).download(storage_path)
+    except Exception as e:  # noqa: BLE001 — per-photo graceful degrade; error dict keeps the batch alive
+        return {
+            'storage_path': storage_path,
+            'error': str(e),
+            'error_stage': 'download',
+            'not_found': _is_storage_not_found(e),
+        }
+
+    try:
         result = read_bibs_from_bytes(
             image_bytes,
             source_name=storage_path,
@@ -61,10 +86,12 @@ def read_storage_photo(
         )
         result['storage_path'] = storage_path
         result['bucket'] = bucket
+        if keep_bytes:
+            result['image_bytes'] = image_bytes
         return result
 
     except Exception as e:  # noqa: BLE001 — per-photo graceful degrade; error dict keeps the batch alive
-        return {'storage_path': storage_path, 'error': str(e)}
+        return {'storage_path': storage_path, 'error': str(e), 'error_stage': 'ocr'}
 
 
 def _is_storage_folder(entry: dict) -> bool:
@@ -312,6 +339,80 @@ def photo_outcome(rows: list[dict], kept: list[dict]) -> str:
     return 'no_bib'
 
 
+def watermarked_path_for(event_id: str, photo_id: str) -> str:
+    # Event first, no uploader uid: nothing runners touch names who uploaded it.
+    return f'{event_id}/{photo_id}.jpg'
+
+
+def store_watermark(sb, photo: dict, event_id: str, image_bytes: bytes) -> str:
+    """Render the owner-name watermark, upload it and mark the photo ready."""
+    rendered = render_watermark(image_bytes, photo.get('owner_name'))
+    path = watermarked_path_for(event_id, photo['photo_id'])
+    sb.storage.from_(WATERMARKED_BUCKET).upload(
+        path=path,
+        file=rendered.jpeg,
+        file_options={'content-type': 'image/jpeg', 'upsert': 'true'},
+    )
+    sb.rpc('photo_set_watermark', {
+        'p_photo_id': photo['photo_id'],
+        'p_status': 'ready',
+        'p_path': path,
+        'p_width': rendered.width,
+        'p_height': rendered.height,
+    }).execute()
+    return path
+
+
+def record_watermark_failure(sb, photo_id: str, error: str) -> None:
+    """Best effort: a photo that already has a watermark stays visible."""
+    try:
+        sb.rpc('photo_set_watermark', {
+            'p_photo_id': photo_id, 'p_status': 'failed', 'p_error': error[:500],
+        }).execute()
+    except Exception:  # the queue item still records the failure
+        logger.warning('could not record watermark failure for photo %s', photo_id, exc_info=True)
+
+
+def purge_third_party_original(sb, photo: dict) -> None:
+    """
+    Third-party photos are never sold in-app, so the clean upload is deleted
+    once its watermarked copy exists. A failed delete leaves a stray private
+    file behind; the photo itself is fine, so it is only logged. If the
+    delete succeeds but recording it fails, the row still names the deleted
+    original: process_photo notices the unreadable original on the next
+    reprocess, finishes the purge and reads the watermarked copy instead.
+    """
+    try:
+        sb.storage.from_(RACE_PHOTOS_BUCKET).remove([photo['original_path']])
+        sb.rpc('photo_set_watermark', {'p_photo_id': photo['photo_id'], 'p_status': 'purged'}).execute()
+    except Exception:  # see docstring
+        logger.warning('could not purge third-party original %r', photo.get('original_path'), exc_info=True)
+
+
+def photo_source(photo: dict | None, storage_path: str) -> tuple[str, str]:
+    """
+    Where the worker reads a photo from: the clean original, or for a
+    third-party photo whose original was purged, its watermarked copy.
+    """
+    if not photo or photo.get('original_path'):
+        return RACE_PHOTOS_BUCKET, (photo or {}).get('original_path') or storage_path
+    if photo.get('watermarked_path'):
+        return WATERMARKED_BUCKET, photo['watermarked_path']
+    raise FileNotFoundError('The photo file is gone (no original or watermarked copy).')
+
+
+def _purge_was_interrupted(photo: dict, bucket: str) -> bool:
+    """
+    A third-party photo whose original can't be read although the row still
+    names it, while its watermarked copy exists: the purge deleted the file
+    but never recorded it (see purge_third_party_original).
+    """
+    return (bucket == RACE_PHOTOS_BUCKET
+            and photo.get('owner_type') == 'third_party'
+            and bool(photo.get('original_path'))
+            and bool(photo.get('watermarked_path')))
+
+
 def process_photo(
     storage_path: str,
     event_id: str,
@@ -320,24 +421,72 @@ def process_photo(
     *,
     sb=None,
     bib_index: BibIndex | EventBibs | None = None,
+    photo: dict | None = None,
 ):
     """
-    Download a photo, read bib candidates, and persist rows to photo_tags.
+    Download a photo, read bib candidates, watermark it, and persist rows
+    to photo_tags.
+
+    `photo` is the event_photos part of a claimed queue item (photo_id,
+    owner_type, owner_name, original_path, watermarked_path). With it, the
+    watermarked copy is rendered and stored BEFORE the tags are written:
+    if watermarking fails the photo fails as a whole, so a tagged photo
+    always has a watermark (spec §3.3). Without it (direct callers), only
+    tags are written.
 
     Reprocessing replaces only AI-owned rows; confirmed and rejected tags
     survive (see replace_ai_tags). The worker passes a shared client and
     the event's BibIndex; other callers get fresh lookups.
     """
     sb = sb or get_supabase_client()
-    result = read_storage_photo(storage_path, sb=sb)
+    has_photo = bool(photo and photo.get('photo_id'))
+    try:
+        bucket, source_path = photo_source(photo if has_photo else None, storage_path)
+    except FileNotFoundError as e:
+        return {'storage_path': storage_path, 'error': str(e)}
+
+    if has_photo:
+        result = read_storage_photo(source_path, bucket=bucket, sb=sb, keep_bytes=True)
+        if (
+            result.get('error')
+            and result.get('error_stage') == 'download'
+            and result.get('not_found')
+            and _purge_was_interrupted(photo, bucket)
+        ):
+            wm_result = read_storage_photo(
+                photo['watermarked_path'], bucket=WATERMARKED_BUCKET, sb=sb, keep_bytes=True
+            )
+            if not wm_result.get('error'):
+                logger.warning('original of third-party photo %s is unreadable; finishing its purge',
+                               photo['photo_id'])
+                purge_third_party_original(sb, photo)
+                bucket, source_path = WATERMARKED_BUCKET, photo['watermarked_path']
+                result = wm_result
+    else:
+        result = read_storage_photo(storage_path, sb=sb)
+    image_bytes = result.pop('image_bytes', None)
     if result.get('error'):
-        return result
+        return {'storage_path': storage_path, 'error': result['error']}
+    # Tags always key on the upload path, whichever file was read.
+    result['storage_path'] = storage_path
+
+    rendered_now = has_photo and bucket == RACE_PHOTOS_BUCKET
+    if rendered_now:
+        try:
+            store_watermark(sb, photo, event_id, image_bytes)
+        except Exception as e:  # noqa: BLE001 — per-photo graceful degrade (NFR09)
+            error = f'Watermark failed: {e}'
+            record_watermark_failure(sb, photo['photo_id'], error)
+            return {'storage_path': storage_path, 'error': error}
 
     try:
         rows = build_photo_tag_rows(result, event_id, organizer_id, batch_id, sb, bib_index)
         saved = replace_ai_tags(sb, event_id, storage_path, rows)
     except Exception as e:  # noqa: BLE001 — per-photo graceful degrade; error dict keeps the batch alive
         return {'storage_path': storage_path, 'error': str(e)}
+
+    if rendered_now and photo.get('owner_type') == 'third_party':
+        purge_third_party_original(sb, photo)
 
     inserted = [tag for tag in saved if tag.get('inserted')]
     kept = [tag for tag in saved if not tag.get('inserted')]
@@ -362,8 +511,13 @@ def enqueue_batch(
     created_by: str | None = None,
     source: str = 'upload',
     prefix: str | None = None,
+    owner: dict | None = None,
 ) -> dict:
-    """Queue a batch for the worker. Re-posting the same batch_id returns the existing batch."""
+    """
+    Queue a batch for the worker. Re-posting the same batch_id returns the
+    existing batch. `owner` ({type, name, contact_url, contact_note}) is
+    validated by enqueue_photo_batch (migration 100); None = organizer-owned.
+    """
     sb = get_supabase_client()
     res = sb.rpc('enqueue_photo_batch', {
         'p_batch_id': batch_id,
@@ -373,6 +527,7 @@ def enqueue_batch(
         'p_source': source,
         'p_prefix': prefix,
         'p_paths': storage_paths,
+        'p_owner': owner,
     }).execute()
     return res.data[0]
 
@@ -385,9 +540,10 @@ def enqueue_prefix(
     bucket: str,
     prefix: str,
     created_by: str | None = None,
+    owner: dict | None = None,
 ) -> dict:
     storage_paths = list_storage_image_paths(bucket, prefix)
-    if not storage_paths:
+    if not storage_paths and not has_purged_photos(event_id, prefix):
         raise NoPhotosFound(prefix)
 
     return enqueue_batch(
@@ -398,7 +554,24 @@ def enqueue_prefix(
         created_by=created_by,
         source='reprocess',
         prefix=prefix,
+        owner=owner,
     )
+
+
+def has_purged_photos(event_id: str, prefix: str) -> bool:
+    """
+    Third-party photos under the prefix whose clean upload was purged:
+    storage listing can't see them, but enqueue_photo_batch re-queues them.
+    """
+    sb = get_supabase_client()
+    query = (sb.table('event_photos').select('id')
+             .eq('event_id', event_id)
+             .or_('original_path.is.null,and(owner_type.eq.third_party,watermarked_path.not.is.null)'))
+    folder = prefix.strip('/')
+    if folder:  # '' or '/' is the bucket root, as for storage listing
+        query = query.like('storage_path', f'{folder}/%')
+    res = query.limit(1).execute()
+    return bool(res.data)
 
 
 def get_batch_status(batch_id: str) -> dict | None:
@@ -423,6 +596,14 @@ def finish_queue_item(item_id: str, outcome: str | None, error: str | None = Non
     }).execute()
 
 
+def photo_from_item(item: dict) -> dict | None:
+    """The event_photos columns claim_photo_batch_items returns (migration 100)."""
+    if not item.get('photo_id'):
+        return None
+    return {key: item.get(key) for key in
+            ('photo_id', 'owner_type', 'owner_name', 'original_path', 'watermarked_path')}
+
+
 def run_queue_item(item: dict, *, sb=None, bib_indexes: BibIndexCache | None = None) -> dict:
     """Process one claimed photo and record its outcome on the batch."""
     sb = sb or get_supabase_client()
@@ -430,7 +611,7 @@ def run_queue_item(item: dict, *, sb=None, bib_indexes: BibIndexCache | None = N
         bib_index = bib_indexes.for_event(item['event_id']) if bib_indexes else None
         result = process_photo(
             item['storage_path'], item['event_id'], item['organizer_id'], item['batch_id'],
-            sb=sb, bib_index=bib_index,
+            sb=sb, bib_index=bib_index, photo=photo_from_item(item),
         )
     except Exception as e:  # noqa: BLE001 — a crash on one photo is recorded as failed, the worker moves on
         result = {'storage_path': item['storage_path'], 'error': str(e)}

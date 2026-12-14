@@ -61,6 +61,15 @@ class TestV2Envelope:
             services._unseal(ic_b64, services._derive_key(USER, "document"),
                              services._user_aad(USER, "document"))
 
+    def test_bank_account_roundtrip_and_isolation(self):
+        env = services.encrypt_bank_account("123456789012", USER)
+        assert services.decrypt_bank_account(env, USER) == "123456789012"
+        with pytest.raises(ValueError):
+            services.decrypt_bank_account(env, OTHER)
+        with pytest.raises(ValueError):
+            services._unseal(env, services._derive_key(USER, "ic_number"),
+                             services._user_aad(USER, "ic_number"))
+
     def test_master_key_never_used_raw(self):
         # _encrypt_ic_number output decrypts with the HKDF key only
         ic = services._encrypt_ic_number("X", USER)
