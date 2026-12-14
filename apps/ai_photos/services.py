@@ -43,6 +43,12 @@ class NoPhotosFound(Exception):
     """A reprocess prefix contained no images."""
 
 
+def _is_storage_not_found(exc: Exception) -> bool:
+    status_code = getattr(exc, 'status_code', None)
+    msg = str(exc).lower()
+    return status_code == 404 or 'not found' in msg or '404' in msg
+
+
 def read_storage_photo(
     storage_path: str,
     *,
@@ -63,6 +69,15 @@ def read_storage_photo(
 
     try:
         image_bytes = sb.storage.from_(bucket).download(storage_path)
+    except Exception as e:  # noqa: BLE001 — per-photo graceful degrade; error dict keeps the batch alive
+        return {
+            'storage_path': storage_path,
+            'error': str(e),
+            'error_stage': 'download',
+            'not_found': _is_storage_not_found(e),
+        }
+
+    try:
         result = read_bibs_from_bytes(
             image_bytes,
             source_name=storage_path,
@@ -76,7 +91,7 @@ def read_storage_photo(
         return result
 
     except Exception as e:  # noqa: BLE001 — per-photo graceful degrade; error dict keeps the batch alive
-        return {'storage_path': storage_path, 'error': str(e)}
+        return {'storage_path': storage_path, 'error': str(e), 'error_stage': 'ocr'}
 
 
 def _is_storage_folder(entry: dict) -> bool:
@@ -432,12 +447,21 @@ def process_photo(
 
     if has_photo:
         result = read_storage_photo(source_path, bucket=bucket, sb=sb, keep_bytes=True)
-        if result.get('error') and _purge_was_interrupted(photo, bucket):
-            logger.warning('original of third-party photo %s is unreadable; finishing its purge',
-                           photo['photo_id'])
-            purge_third_party_original(sb, photo)
-            bucket, source_path = WATERMARKED_BUCKET, photo['watermarked_path']
-            result = read_storage_photo(source_path, bucket=bucket, sb=sb, keep_bytes=True)
+        if (
+            result.get('error')
+            and result.get('error_stage') == 'download'
+            and result.get('not_found')
+            and _purge_was_interrupted(photo, bucket)
+        ):
+            wm_result = read_storage_photo(
+                photo['watermarked_path'], bucket=WATERMARKED_BUCKET, sb=sb, keep_bytes=True
+            )
+            if not wm_result.get('error'):
+                logger.warning('original of third-party photo %s is unreadable; finishing its purge',
+                               photo['photo_id'])
+                purge_third_party_original(sb, photo)
+                bucket, source_path = WATERMARKED_BUCKET, photo['watermarked_path']
+                result = wm_result
     else:
         result = read_storage_photo(storage_path, sb=sb)
     image_bytes = result.pop('image_bytes', None)
@@ -542,7 +566,7 @@ def has_purged_photos(event_id: str, prefix: str) -> bool:
     sb = get_supabase_client()
     query = (sb.table('event_photos').select('id')
              .eq('event_id', event_id)
-             .is_('original_path', 'null'))
+             .or_('original_path.is.null,and(owner_type.eq.third_party,watermarked_path.not.is.null)'))
     folder = prefix.strip('/')
     if folder:  # '' or '/' is the bucket root, as for storage listing
         query = query.like('storage_path', f'{folder}/%')

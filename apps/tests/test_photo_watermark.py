@@ -204,7 +204,7 @@ def test_interrupted_purge_finishes_and_reads_the_watermarked_copy():
     sb = MagicMock()
     sb.rpc.return_value.execute.return_value.data = []
     reads = [
-        {'storage_path': 'u/e/b/a.jpg', 'error': 'Object not found'},
+        {'storage_path': 'u/e/b/a.jpg', 'error': 'Object not found', 'error_stage': 'download', 'not_found': True},
         {'storage_path': 'x', 'detections': [], 'image_bytes': jpeg(400, 300)},
     ]
     with patch('apps.ai_photos.services.read_storage_photo', side_effect=reads) as reader:
@@ -224,6 +224,44 @@ def test_unreadable_original_of_unwatermarked_third_party_photo_just_fails():
                              read={'storage_path': 'x', 'error': 'Could not decode image'})
     assert result['error'] == 'Could not decode image'
     assert reader.call_count == 1
+    sb.rpc.assert_not_called()
+
+
+def test_ocr_error_does_not_purge_third_party_original():
+    row = photo(owner_type='third_party', watermarked=f'{EVENT}/{PHOTO}.jpg')
+    result, sb, reader = run(row, read={'storage_path': 'u/e/b/a.jpg', 'error': 'OCR crash', 'error_stage': 'ocr'})
+    assert result['error'] == 'OCR crash'
+    assert reader.call_count == 1
+    sb.storage.from_.return_value.remove.assert_not_called()
+    sb.rpc.assert_not_called()
+
+
+def test_transient_download_error_does_not_purge_third_party_original():
+    row = photo(owner_type='third_party', watermarked=f'{EVENT}/{PHOTO}.jpg')
+    result, sb, reader = run(
+        row,
+        read={'storage_path': 'u/e/b/a.jpg', 'error': '503 Service Unavailable',
+              'error_stage': 'download', 'not_found': False},
+    )
+    assert result['error'] == '503 Service Unavailable'
+    assert reader.call_count == 1
+    sb.storage.from_.return_value.remove.assert_not_called()
+    sb.rpc.assert_not_called()
+
+
+def test_interrupted_purge_aborts_when_watermarked_copy_is_also_unreadable():
+    row = photo(owner_type='third_party', watermarked=f'{EVENT}/{PHOTO}.jpg')
+    sb = MagicMock()
+    reads = [
+        {'storage_path': 'u/e/b/a.jpg', 'error': 'Object not found', 'error_stage': 'download', 'not_found': True},
+        {'storage_path': f'{EVENT}/{PHOTO}.jpg', 'error': 'Object not found', 'error_stage': 'download', 'not_found': True},
+    ]
+    with patch('apps.ai_photos.services.read_storage_photo', side_effect=reads) as reader:
+        result = services.process_photo('u/e/b/a.jpg', EVENT, ORG, BATCH, sb=sb,
+                                        bib_index=services.BibIndex([]), photo=row)
+    assert result['error'] == 'Object not found'
+    assert reader.call_count == 2
+    sb.storage.from_.return_value.remove.assert_not_called()
     sb.rpc.assert_not_called()
 
 
@@ -291,6 +329,20 @@ def test_read_storage_photo_keeps_bytes_on_request():
     with patch('apps.ai_photos.services.read_bibs_from_bytes', return_value={'detections': []}):
         result = services.read_storage_photo('a.jpg', sb=sb, keep_bytes=True)
     assert result['image_bytes'] == b'raw'
+
+
+def test_read_storage_photo_distinguishes_download_and_ocr_errors():
+    sb = MagicMock()
+    sb.storage.from_.return_value.download.side_effect = RuntimeError('404 Object not found')
+    dl_err = services.read_storage_photo('a.jpg', sb=sb)
+    assert dl_err['error_stage'] == 'download'
+    assert dl_err['not_found'] is True
+
+    sb.storage.from_.return_value.download.side_effect = None
+    sb.storage.from_.return_value.download.return_value = b'raw'
+    with patch('apps.ai_photos.services.read_bibs_from_bytes', side_effect=ValueError('bad jpeg')):
+        ocr_err = services.read_storage_photo('a.jpg', sb=sb)
+    assert ocr_err == {'storage_path': 'a.jpg', 'error': 'bad jpeg', 'error_stage': 'ocr'}
 
 
 # ── enqueue with owner ──────────────────────────────────────────
@@ -362,18 +414,18 @@ def test_reprocess_of_only_purged_photos_still_enqueues():
 
 def test_has_purged_photos_queries_the_prefix():
     sb = MagicMock()
-    chain = sb.table.return_value.select.return_value.eq.return_value.is_.return_value.like.return_value
+    chain = sb.table.return_value.select.return_value.eq.return_value.or_.return_value.like.return_value
     chain.limit.return_value.execute.return_value.data = [{'id': PHOTO}]
     with patch('apps.ai_photos.services.get_supabase_client', return_value=sb):
         assert services.has_purged_photos(EVENT, '/u/e/b/') is True
-    assert sb.table.return_value.select.return_value.eq.return_value.is_.return_value.like.call_args.args == \
+    assert sb.table.return_value.select.return_value.eq.return_value.or_.return_value.like.call_args.args == \
         ('storage_path', 'u/e/b/%')
 
 
 @pytest.mark.parametrize('prefix', ['', '/'])
 def test_has_purged_photos_at_the_bucket_root_skips_the_path_filter(prefix):
     sb = MagicMock()
-    query = sb.table.return_value.select.return_value.eq.return_value.is_.return_value
+    query = sb.table.return_value.select.return_value.eq.return_value.or_.return_value
     query.limit.return_value.execute.return_value.data = [{'id': PHOTO}]
     with patch('apps.ai_photos.services.get_supabase_client', return_value=sb):
         assert services.has_purged_photos(EVENT, prefix) is True
@@ -431,3 +483,16 @@ def test_command_all_for_one_event_rerenders_every_status():
     with patch('apps.ai_photos.services.get_supabase_client', return_value=sb):
         call_command('watermark_photos', '--all', '--event', EVENT)
     query.in_.assert_not_called()
+
+
+def test_command_recovers_interrupted_third_party_purge(capsys):
+    row = {**ROW, 'owner_type': 'third_party', 'watermarked_path': f'{EVENT}/{PHOTO}.jpg'}
+    sb, _ = command_sb([[row]])
+    sb.storage.from_.return_value.download.side_effect = [
+        RuntimeError('404 Object not found'),
+        jpeg(300, 200),
+    ]
+    with patch('apps.ai_photos.services.get_supabase_client', return_value=sb):
+        call_command('watermark_photos', '--pending')
+    assert 'watermark_photos: 1 rendered, 0 failed' in capsys.readouterr().out
+    assert sb.rpc.call_args.args[1] == {'p_photo_id': PHOTO, 'p_status': 'purged'}

@@ -36,9 +36,29 @@ def watermark_one(sb, row: dict) -> str | None:
         'owner_type': row['owner_type'],
         'owner_name': row['owner_name'],
         'original_path': row['original_path'],
+        'watermarked_path': row.get('watermarked_path'),
     }
     try:
         image_bytes = sb.storage.from_(services.RACE_PHOTOS_BUCKET).download(row['original_path'])
+    except Exception as exc:  # noqa: BLE001 — one bad photo must not stop the run
+        if services._is_storage_not_found(exc) and services._purge_was_interrupted(
+            photo, services.RACE_PHOTOS_BUCKET
+        ):
+            try:
+                sb.storage.from_(services.WATERMARKED_BUCKET).download(photo['watermarked_path'])
+                services.purge_third_party_original(sb, photo)
+                return None
+            except Exception:  # noqa: BLE001 — fall through to record failure
+                services.logger.warning(
+                    'watermarked copy unreadable for %s during purge recovery',
+                    row['id'],
+                    exc_info=True,
+                )
+        error = f'Watermark failed: {exc}'
+        services.record_watermark_failure(sb, row['id'], error)
+        return error
+
+    try:
         services.store_watermark(sb, photo, row['event_id'], image_bytes)
     except Exception as exc:  # noqa: BLE001 — one bad photo must not stop the run
         error = f'Watermark failed: {exc}'
