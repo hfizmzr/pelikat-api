@@ -16,6 +16,8 @@ Scopes are resolved per request by route (P2 split):
     can serve many representatives), repc-proof/view → repc_proof_view
 """
 
+import uuid
+
 from rest_framework.throttling import SimpleRateThrottle
 
 _SCOPE_BY_URL_NAME = {
@@ -72,6 +74,10 @@ class UserScopedRateThrottle(SimpleRateThrottle):
             user_id = request.headers.get("X-User-Id")
         if isinstance(user_id, str) and user_id.strip():
             ident = user_id.strip()
+            try:
+                ident = str(uuid.UUID(ident))
+            except ValueError:
+                pass
         else:
             ident = (
                 request.headers.get("X-Forwarded-For", "").split(",")[0].strip()

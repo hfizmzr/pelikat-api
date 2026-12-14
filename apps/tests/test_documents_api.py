@@ -375,6 +375,24 @@ class TestThrottleKeyGuard:
         key = self._key({"user_id": "body-uid"}, headers={"X-User-Id": "hdr-uid"})
         assert key == "throttle_ic_doc_upload_body-uid", key
 
+    def test_uuid_identities_are_canonicalized(self):
+        from types import SimpleNamespace
+        dotted = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        compact_upper = "DDDDDDDDDDDD4DDD8DDDDDDDDDDDDDDD"
+        other = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+
+        def bank_key(org_id):
+            req = SimpleNamespace(
+                data={"organizer_id": org_id},
+                headers={},
+                META={"REMOTE_ADDR": "10.0.0.1"},
+                resolver_match=SimpleNamespace(url_name="documents_encrypt_bank"),
+            )
+            return UserScopedRateThrottle().get_cache_key(req, None)
+
+        assert bank_key(dotted) == bank_key(compact_upper) == f"throttle_bank_encrypt_{dotted}"
+        assert bank_key(other) != bank_key(dotted)
+
 
 @pytest.mark.security
 class TestMiddlewareFailClosed:
