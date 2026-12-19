@@ -57,7 +57,7 @@ function readApiKey() {
           '\\': '\\', '"': '"', "'": "'",
           n: '\n', r: '\r', t: '\t', a: '\x07', b: '\b', f: '\f', v: '\v',
         };
-        return dbl[1].replace(/\\(.)/g, (_, ch) => escapes[ch] ?? ch);
+        return dbl[1].replace(/\\(.)/g, (_, ch) => escapes[ch] ?? ('\\' + ch));
       }
       // python-dotenv: an unquoted value ends at whitespace followed by '#'.
       return lastRaw.replace(/\s+#.*$/, '').trim();
