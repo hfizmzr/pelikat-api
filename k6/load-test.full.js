@@ -41,15 +41,26 @@ function readApiKey() {
   try {
     const envFile = open('../.env');
     const lines = envFile.split('\n');
-    // Use slice (not split('=')) so base64 '=' padding survives intact.
+    let lastRaw = null;
     for (const line of lines) {
       const trimmed = line.trim();
-      if (trimmed.startsWith('#') || !trimmed.startsWith('INTERNAL_API_KEY=')) continue;
-      const raw = trimmed.slice('INTERNAL_API_KEY='.length).trim();
-      const quoted = raw.match(/^(["'])(.*?)\1/);
-      if (quoted) return quoted[2];
+      if (trimmed.startsWith('#')) continue;
+      const match = trimmed.match(/^(?:export\s+)?INTERNAL_API_KEY\s*=\s*(.*)$/);
+      if (match) lastRaw = match[1].trim();
+    }
+    if (lastRaw !== null) {
+      const single = lastRaw.match(/^'([^']*)'/);
+      if (single) return single[1];
+      const dbl = lastRaw.match(/^"((?:[^"\\]|\\.)*)"/);
+      if (dbl) {
+        const escapes = {
+          '\\': '\\', '"': '"', "'": "'",
+          n: '\n', r: '\r', t: '\t', a: '\x07', b: '\b', f: '\f', v: '\v',
+        };
+        return dbl[1].replace(/\\(.)/g, (_, ch) => escapes[ch] ?? ch);
+      }
       // python-dotenv: an unquoted value ends at whitespace followed by '#'.
-      return raw.replace(/\s+#.*$/, '');
+      return lastRaw.replace(/\s+#.*$/, '').trim();
     }
   } catch (_) {
     // .env file not found or unreadable
