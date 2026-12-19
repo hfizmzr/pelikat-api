@@ -44,6 +44,26 @@ jobs:
           INTERNAL_API_KEY: ci-dummy-internal-key
         run: pytest --cov=apps --cov-report=term-missing
 
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11' # matches Dockerfile.prod
+          cache: pip
+
+      - name: Install security tooling
+        run: pip install bandit==1.9.4 pip-audit==2.10.1
+
+      - name: Bandit SAST (high severity)
+        continue-on-error: false
+        run: bandit -r apps pelikat -lll
+
+      - name: Dependency audit (pip-audit)
+        run: pip-audit -r requirements.txt
+
   docker:
     # Images live on Docker Hub (docker.io/hfizmzr/pelikat-api, public).
     # :staging is a mutable tag that Portainer re-pulls on every webhook
