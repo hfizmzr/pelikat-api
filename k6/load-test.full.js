@@ -14,12 +14,12 @@ import { check, sleep } from 'k6';
  *                       + GET /payments/status?reference_number=... (200 or 404)
  *
  * Usage:
- *   k6 run k6/load-test.uc-full.js                        # 50 VUs (default)
- *   K6_VUS=20 k6 run k6/load-test.uc-full.js              # local smoke
- *   K6_VUS=500 k6 run k6/load-test.uc-full.js             # NFR01/NFR08 500-VU staging run
- *   INTERNAL_API_KEY=xxx k6 run k6/load-test.uc-full.js   # pass API key
- *   K6_PAYMENT_REF=<uuid> k6 run k6/load-test.uc-full.js  # optional seeded reference_number
- *   K6_P95_MS=1000 k6 run k6/load-test.uc-full.js         # override p95 threshold
+ *   k6 run k6/load-test.full.js                           # 50 VUs (default)
+ *   K6_VUS=20 k6 run k6/load-test.full.js                 # local smoke
+ *   K6_VUS=500 k6 run k6/load-test.full.js                # NFR01/NFR08 500-VU staging run
+ *   INTERNAL_API_KEY=xxx k6 run k6/load-test.full.js      # pass API key
+ *   K6_PAYMENT_REF=<uuid> k6 run k6/load-test.full.js     # optional seeded reference_number
+ *   K6_P95_MS=1000 k6 run k6/load-test.full.js            # override p95 threshold
  *
  * Auto-detection:
  *   - INTERNAL_API_KEY: auto-reads from ../.env if not set via env var
@@ -52,7 +52,7 @@ function readApiKey() {
   }
 
   console.warn('WARNING: INTERNAL_API_KEY not set. Pass it via:');
-  console.warn('  INTERNAL_API_KEY=$(grep INTERNAL_API_KEY .env | cut -d= -f2-) k6 run k6/load-test.uc-full.js');
+  console.warn('  INTERNAL_API_KEY=$(grep INTERNAL_API_KEY .env | cut -d= -f2-) k6 run k6/load-test.full.js');
   return '';
 }
 
