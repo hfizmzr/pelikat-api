@@ -15,8 +15,8 @@ import { check, sleep } from 'k6';
  *
  * Usage:
  *   k6 run k6/load-test.full.js                           # 50 VUs (default)
- *   K6_VUS=20 k6 run k6/load-test.full.js                 # local smoke
- *   K6_VUS=500 k6 run k6/load-test.full.js                # NFR01/NFR08 500-VU staging run
+ *   K6_MAX_VUS=20 k6 run k6/load-test.full.js                 # local smoke
+ *   K6_MAX_VUS=500 k6 run k6/load-test.full.js                # NFR01/NFR08 500-VU staging run
  *   INTERNAL_API_KEY=xxx k6 run k6/load-test.full.js      # pass API key
  *   K6_PAYMENT_REF=<uuid> k6 run k6/load-test.full.js     # optional seeded reference_number
  *   K6_P95_MS=1000 k6 run k6/load-test.full.js            # override p95 threshold
@@ -27,7 +27,7 @@ import { check, sleep } from 'k6';
  */
 
 const BASE_URL = (__ENV.API_BASE_URL || 'http://localhost:8000').replace(/\/+$/, '');
-const MAX_VUS = Math.min(Math.max(parseInt(__ENV.K6_VUS, 10) || 50, 1), 500);
+const MAX_VUS = Math.min(Math.max(parseInt(__ENV.K6_MAX_VUS, 10) || 50, 1), 500);
 const P95_MS = parseInt(__ENV.K6_P95_MS, 10) || 1000;
 const ERROR_RATE = __ENV.K6_ERROR_RATE || '0.01';
 const PAYMENT_REF = __ENV.K6_PAYMENT_REF || '00000000-0000-0000-0000-000000000099';
@@ -45,14 +45,18 @@ function readApiKey() {
     for (const line of lines) {
       const trimmed = line.trim();
       if (trimmed.startsWith('#') || !trimmed.startsWith('INTERNAL_API_KEY=')) continue;
-      return trimmed.slice('INTERNAL_API_KEY='.length).replace(/^["']|["']$/g, '');
+      const raw = trimmed.slice('INTERNAL_API_KEY='.length).trim();
+      const quoted = raw.match(/^(["'])(.*?)\1/);
+      if (quoted) return quoted[2];
+      // python-dotenv: an unquoted value ends at whitespace followed by '#'.
+      return raw.replace(/\s+#.*$/, '');
     }
   } catch (_) {
     // .env file not found or unreadable
   }
 
   console.warn('WARNING: INTERNAL_API_KEY not set. Pass it via:');
-  console.warn('  INTERNAL_API_KEY=$(grep INTERNAL_API_KEY .env | cut -d= -f2-) k6 run k6/load-test.full.js');
+  console.warn('  INTERNAL_API_KEY=<key> k6 run k6/load-test.full.js');
   return '';
 }
 
@@ -77,12 +81,18 @@ function syntheticUuid() {
 }
 
 export const options = {
-  stages: [
-    // Integer targets only — k6 rejects fractional stage targets.
-    { duration: '15s', target: Math.min(Math.ceil(MAX_VUS * 0.3), 100) },
-    { duration: '30s', target: MAX_VUS },
-    { duration: '10s', target: 0 },
-  ],
+  scenarios: {
+    load: {
+      executor: 'ramping-vus',
+      startVUs: 0,
+      stages: [
+        // Integer targets only — k6 rejects fractional stage targets.
+        { duration: '15s', target: Math.min(Math.ceil(MAX_VUS * 0.3), 100) },
+        { duration: '30s', target: MAX_VUS },
+        { duration: '10s', target: 0 },
+      ],
+    },
+  },
   thresholds: {
     http_req_duration: [`p(95)<${P95_MS}`],
     http_req_failed: [`rate<${ERROR_RATE}`],
