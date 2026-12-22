@@ -14,7 +14,6 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
-
 from pelikat.supabase import get_sb
 
 from .hitpay import (
