@@ -21,8 +21,8 @@ JPEG_QUALITY = 82
 ANGLE_DEGREES = 30
 # Refuse decompression bombs well before Pillow's own warning threshold.
 MAX_SOURCE_PIXELS = 80_000_000
-TEXT_FILL = (255, 255, 255, 70)      # ~27% white
-STROKE_FILL = (0, 0, 0, 50)          # thin dark edge so the text shows on light shots
+TEXT_FILL = (255, 255, 255, 40)      # ~16% white
+STROKE_FILL = (0, 0, 0, 28)          # thin dark edge so the text shows on light shots
 MAX_TEXT_LENGTH = 60
 
 _FONT_PATH = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
