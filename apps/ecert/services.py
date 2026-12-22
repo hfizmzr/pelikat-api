@@ -10,7 +10,6 @@ import os
 import re
 import time
 
-from pelikat.supabase import get_sb as get_supabase_client
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from apps.ecert.assets import (
@@ -19,6 +18,7 @@ from apps.ecert.assets import (
     ThemeAssetError,
     fetch_theme_asset,
 )
+from pelikat.supabase import get_sb as get_supabase_client
 
 _log = logging.getLogger('ecert')
 

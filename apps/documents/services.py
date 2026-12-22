@@ -36,8 +36,9 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from django.conf import settings
-from pelikat.supabase import get_sb as get_supabase_client
 from PIL import Image  # module unwarped: header peek only, no full decode
+
+from pelikat.supabase import get_sb as get_supabase_client
 
 from .mrz import parse_td3, passport_number_valid
 from .nric import extract_nric_from_text, validate_nric

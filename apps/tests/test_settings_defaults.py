@@ -5,9 +5,10 @@ Settings defaults must be production-safe when the env var is unset (M5)."""
 import logging
 from pathlib import Path
 
-import pelikat.settings as settings_module
 import pytest
 from django.core.exceptions import ImproperlyConfigured
+
+import pelikat.settings as settings_module
 
 
 def _load_fresh_settings(monkeypatch):

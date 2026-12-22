@@ -4,9 +4,10 @@ QR Security Views
 
 from datetime import UTC, datetime, timedelta
 
-from pelikat.supabase import get_sb as _supabase
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
+
+from pelikat.supabase import get_sb as _supabase
 
 from .services import generate_consent_code, sign_qr, verify_qr
 

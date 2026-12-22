@@ -10,8 +10,9 @@ here; that path is covered at the request layer.)
 """
 
 import pytest
-from pelikat.exceptions import exception_handler
 from rest_framework.exceptions import ValidationError
+
+from pelikat.exceptions import exception_handler
 
 
 class TestListPayload:
