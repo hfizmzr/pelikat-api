@@ -341,6 +341,7 @@ def extract_bib_number(ocr_result, pattern: re.Pattern, min_conf: float):
                     "score": score,
                     "bib_number": bib_number,
                     "ocr_confidence": confidence,
+                    "points": points,
                     "raw_text": raw_text,
                     "normalized_text": normalized,
                 }
@@ -351,6 +352,46 @@ def extract_bib_number(ocr_result, pattern: re.Pattern, min_conf: float):
 
     candidates.sort(key=lambda item: item["score"], reverse=True)
     return candidates[0]
+
+
+def text_box_in_frame(points, crop_box, crop, ocr_input) -> list[float] | None:
+    """Where the text itself sits in the photo (x1, y1, x2, y2), inside its bib box."""
+    if points is None or len(points) == 0:
+        return None
+    scale_x = crop.shape[1] / ocr_input.shape[1]
+    scale_y = crop.shape[0] / ocr_input.shape[0]
+    xs = [crop_box[0] + float(point[0]) * scale_x for point in points]
+    ys = [crop_box[1] + float(point[1]) * scale_y for point in points]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
+def best_read(detections: list[dict]) -> dict:
+    """
+    The photo's headline bib_number, confidence and status.
+
+    Ranking decided on staging parity data (manager-approved): select by
+    extract score (height + length + OCR-confidence composite from
+    extract_bib_number), then OCR confidence, then YOLO confidence.
+    Rationale: with RapidOCR, both bib4 reads saturate at OCR conf 1.0,
+    so (ocr_conf, yolo_conf) alone flips the old outcome to the shorter
+    "3004" misread; the extract score restores the deterministic old
+    outcome (longer full-number "5073" wins). Single-read samples
+    (bib5 "499") and no-read samples (bib2) are unaffected.
+    """
+    best = max(
+        (item for item in detections if item.get("bib_number")),
+        key=lambda item: (
+            item.get("extract_score", 0.0),
+            item.get("ocr_confidence", 0.0),
+            item.get("yolo_confidence", 0.0),
+        ),
+        default=None,
+    )
+    return {
+        "bib_number": best["bib_number"] if best else None,
+        "confidence": best["ocr_confidence"] if best else 0.0,
+        "status": best["status"] if best else "discarded",
+    }
 
 
 def decode_image(image_bytes: bytes) -> np.ndarray:
@@ -399,7 +440,8 @@ def read_bibs_from_image(
         if crop is None:
             continue
 
-        ocr_result = ocr.ocr(preprocess_for_ocr(crop, options.upscale_factor))
+        ocr_input = preprocess_for_ocr(crop, options.upscale_factor)
+        ocr_result = ocr.ocr(ocr_input)
         candidate = extract_bib_number(ocr_result, pattern, options.ocr_conf)
 
         detection = {
@@ -418,6 +460,7 @@ def read_bibs_from_image(
                     "bib_number": candidate["bib_number"],
                     "ocr_confidence": candidate["ocr_confidence"],
                     "raw_text": candidate["raw_text"],
+                    "text_box": text_box_in_frame(candidate["points"], crop_box, crop, ocr_input),
                     "normalized_text": candidate["normalized_text"],
                     "extract_score": candidate["score"],
                     "status": status_for_confidence(candidate["ocr_confidence"], options),
@@ -427,34 +470,12 @@ def read_bibs_from_image(
             detection["extract_score"] = 0.0
         detections.append(detection)
 
-    # Ranking decided on staging parity data (manager-approved): select by
-    # extract score (height + length + OCR-confidence composite from
-    # extract_bib_number), then OCR confidence, then YOLO confidence.
-    # Rationale: with RapidOCR, both bib4 reads saturate at OCR conf 1.0,
-    # so (ocr_conf, yolo_conf) alone flips the old outcome to the shorter
-    # "3004" misread; the extract score restores the deterministic old
-    # outcome (longer full-number "5073" wins). Single-read samples
-    # (bib5 "499") and no-read samples (bib2) are unaffected.
-    best_detection = None
-    readable = [item for item in detections if item["bib_number"]]
-    if readable:
-        best_detection = max(
-            readable,
-            key=lambda item: (
-                item["extract_score"],
-                item["ocr_confidence"],
-                item["yolo_confidence"],
-            ),
-        )
-
     height, width = image.shape[:2]
     return {
         "source_name": source_name,
         "width": width,
         "height": height,
-        "bib_number": best_detection["bib_number"] if best_detection else None,
-        "confidence": best_detection["ocr_confidence"] if best_detection else 0.0,
-        "status": best_detection["status"] if best_detection else "discarded",
+        **best_read(detections),
         "detections": detections,
     }
 

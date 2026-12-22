@@ -2,7 +2,7 @@
 Layers: Pillow render (real images), worker + views + command with Supabase mocked.
 
 Every photo a runner sees is a watermarked derivative: the owner's name in
-diagonal tiled text, downscaled, without EXIF. The worker reads bibs on the
+diagonal tiled text plus one link line (migration 104), downscaled, without EXIF. The worker reads bibs on the
 clean original, stores the watermark BEFORE writing tags (a failure fails the
 whole photo), and deletes third-party originals afterwards.
 """
@@ -10,12 +10,13 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 from django.core.management import CommandError, call_command
 from PIL import Image, ImageChops, ImageFont
 from rest_framework.test import APIRequestFactory
 
-from apps.ai_photos import services, views, watermark
+from apps.ai_photos import reader, services, views, watermark
 from apps.ai_photos.management.commands import watermark_photos
 
 FIXTURE = Path(__file__).parent / 'fixtures' / 'bib-sample-1.jpg'
@@ -85,6 +86,55 @@ def test_text_covers_every_quadrant():
 ])
 def test_watermark_text(name, expected):
     assert watermark.watermark_text(name) == expected
+
+
+# Same cases as printedLink in pelikat-web/tests/lib/photos.test.ts.
+@pytest.mark.parametrize('url, expected', [
+    ('https://wa.me/60123456789', 'wa.me/60123456789'),
+    ('https://www.kk-photos.com/galleries/PBHM26/', 'kk-photos.com/galleries/PBHM26'),
+    ('https://facebook.com/profile.php?id=123', 'facebook.com/profile.php?id=123'),
+    ('https://wa.me/60123456789?text=' + 'x' * 60, 'wa.me/60123456789'),
+    ('https://photos.example/' + 'a' * 60, 'photos.example/' + 'a' * 60),
+    ('https://photos.example/' + 'a' * 100, 'photos.example'),
+    ('https://' + 'h' * 120, 'h' * 100),
+    ('', ''),
+    (None, ''),
+])
+def test_link_text(url, expected):
+    assert watermark.link_text(url) == expected
+
+
+@pytest.mark.parametrize('size', [(1200, 800), (1365, 2048), (300, 600)])
+def test_link_is_one_line_at_the_bottom_inside_the_frame(size):
+    width, height = size
+    url = 'https://photos.example/' + 'w' * 85
+    without = Image.open(BytesIO(watermark.render_watermark(jpeg(*size), 'Org A').jpeg)).convert('RGB')
+    linked = Image.open(BytesIO(watermark.render_watermark(jpeg(*size), 'Org A', url).jpeg)).convert('RGB')
+    diff = ImageChops.difference(without, linked).convert('L').point(lambda v: 255 if v > 40 else 0)
+    left, top, right, bottom = diff.getbbox()
+    assert top > height * 0.9 and bottom < height
+    assert left >= width * 0.03 and right <= width * 0.97
+    assert abs((left + right) / 2 - width / 2) < width * 0.03
+
+
+@pytest.mark.parametrize('avoid, at_top', [
+    ([], False),
+    ([(0.1, 0.3, 0.3, 0.5)], False),                              # bib mid-frame
+    ([(0.4, 0.85, 0.6, 1.0)], True),                              # bib under the bottom line
+    ([(0.0, 0.85, 0.05, 1.0)], False),                            # beside the line
+    ([(0.49, 0.9, 0.51, 1.0), (0.3, 0.0, 0.7, 0.2)], False),      # both blocked: cover less
+])
+def test_link_moves_to_the_top_rather_than_cover_a_bib(avoid, at_top):
+    args = (jpeg(1200, 800), 'Org A')
+    plain = Image.open(BytesIO(watermark.render_watermark(*args).jpeg)).convert('L')
+    linked = Image.open(BytesIO(watermark.render_watermark(*args, 'https://org.example', avoid=avoid).jpeg)).convert('L')
+    _, top, _, bottom = ImageChops.difference(plain, linked).point(lambda v: 255 if v > 40 else 0).getbbox()
+    assert (bottom < 80) if at_top else (top > 720)
+
+
+def test_no_link_leaves_the_photo_as_before():
+    assert watermark.render_watermark(jpeg(400, 300), 'Org A', None).jpeg == \
+        watermark.render_watermark(jpeg(400, 300), 'Org A').jpeg
 
 
 @pytest.mark.parametrize('data', [b'', b'not an image at all', FIXTURE.read_bytes()[:200]])
@@ -160,6 +210,69 @@ def test_worker_watermarks_before_tags():
     assert upload['file_options'] == {'content-type': 'image/jpeg', 'upsert': 'true'}
     sb.storage.from_.return_value.remove.assert_not_called()
     assert 'image_bytes' not in result
+
+
+def test_bib_boxes_are_fractions_of_the_frame():
+    result = {'width': 400, 'height': 200, 'detections': [{'box': [100, 150, 200, 200]}, {'bib_number': '7'}]}
+    assert services.bib_boxes(result) == [(0.25, 0.75, 0.5, 1.0)]
+    assert services.bib_boxes({'detections': [{'box': [1, 2, 3, 4]}]}) == []
+
+
+def test_worker_keeps_the_link_off_detected_bibs():
+    read = {'storage_path': 'x', 'width': 400, 'height': 300, 'image_bytes': jpeg(400, 300),
+            'detections': [{'box': [100, 270, 200, 300], 'bib_number': None, 'status': 'discarded'}]}
+    with patch('apps.ai_photos.services.render_watermark', wraps=watermark.render_watermark) as render:
+        run(photo(), read=read)
+    assert render.call_args.kwargs['avoid'] == [(0.25, 0.9, 0.5, 1.0)]
+
+
+def test_reprocess_ignores_a_phone_number_read_from_the_printed_link():
+    row = {**photo(owner_type='third_party', original=None, watermarked=f'{EVENT}/{PHOTO}.jpg'),
+           'contact_url': 'https://wa.me/60123456789'}
+
+    bottom, top = watermark.link_strips((1200, 800), 'wa.me/60123456789')
+    middle = (bottom[0] + bottom[2]) // 2
+
+    def read(bib, text_box, raw=None):
+        return {'bib_number': bib, 'raw_text': raw or bib, 'text_box': text_box, 'box': [0, 0, 1200, 800],
+                'status': 'auto', 'ocr_confidence': 0.99}
+
+    detections = [read('123456', [middle, *bottom[1:]], '123456789'),               # the link itself
+                  read('60123456', [top[0], top[1], middle, top[3]]),               # the link, printed at the top
+                  read('2345', [middle, 300, middle + 90, 340]),                    # real bib, mid-frame
+                  read('3456', [middle, 730, middle + 90, 795]),                    # real bib, larger than the link
+                  read('4567', [20, bottom[1], 60, bottom[3]]),                     # real bib, beside the link
+                  read('3063', [middle, *bottom[1:]]),                              # not in the link
+                  read('234', [middle, *bottom[1:]]),                               # too short to be sure
+                  read('5678', None)]                                               # position unknown
+    result, sb, _ = run(row, read={'storage_path': 'x', 'width': 1200, 'height': 800, 'bib_number': '123456',
+                                   'confidence': 0.99, 'status': 'auto', 'detections': detections})
+    saved = sb.rpc.call_args_list[0].args[1]['p_rows']
+    assert [r['bib_number'] for r in saved] == ['2345', '3456', '4567', '3063', '234', '5678']
+    assert result['bib_number'] == '2345'
+
+
+def test_photo_with_only_a_link_read_has_no_bib():
+    strip = watermark.link_strips((1200, 800), 'wa.me/60123456789')[0]
+    result = {'width': 1200, 'height': 800, 'bib_number': '123456', 'confidence': 0.99, 'status': 'auto',
+              'detections': [{'bib_number': '123456', 'raw_text': '123456', 'text_box': list(strip)}]}
+    services.drop_link_reads(result, {'owner_type': 'third_party', 'contact_url': 'https://wa.me/60123456789'})
+    assert (result['detections'], result['bib_number'], result['confidence'], result['status']) == \
+        ([], None, 0.0, 'discarded')
+
+
+def test_text_box_is_mapped_back_to_the_photo():
+    crop, ocr_input = np.zeros((40, 100, 3)), np.zeros((120, 300, 3))
+    points = [[30, 60], [150, 60], [150, 90], [30, 90]]
+    assert reader.text_box_in_frame(points, (200, 500, 300, 540), crop, ocr_input) == [210, 520, 250, 530]
+    assert reader.text_box_in_frame([], (0, 0, 1, 1), crop, ocr_input) is None
+
+
+def test_worker_prints_the_batch_link():
+    with patch('apps.ai_photos.services.render_watermark', wraps=watermark.render_watermark) as render:
+        run({**photo(), 'contact_url': 'https://org.example'})
+        run(photo('pelikat'))
+    assert [c.args[1:] for c in render.call_args_list] == [('Org A', 'https://org.example'), ('Org A', None)]
 
 
 def test_watermark_failure_fails_the_photo_without_tags():
@@ -312,7 +425,8 @@ def test_tag_write_failure_after_watermark_returns_error():
 def test_run_queue_item_passes_the_claimed_photo():
     item = {'id': 'item-1', 'storage_path': 'a.jpg', 'event_id': EVENT, 'organizer_id': ORG,
             'batch_id': BATCH, 'photo_id': PHOTO, 'owner_type': 'pelikat', 'owner_name': 'Pelikat',
-            'original_path': 'a.jpg', 'watermarked_path': None}
+            'original_path': 'a.jpg', 'watermarked_path': None,
+            'contact_url': None, 'event_slug': 'run-1a2b3c4d'}
     with patch('apps.ai_photos.services.process_photo',
                return_value={'outcome': 'no_bib', 'saved_tags': 1}) as process, \
          patch('apps.ai_photos.services.finish_queue_item'):
@@ -320,6 +434,7 @@ def test_run_queue_item_passes_the_claimed_photo():
     assert process.call_args.kwargs['photo'] == {
         'photo_id': PHOTO, 'owner_type': 'pelikat', 'owner_name': 'Pelikat',
         'original_path': 'a.jpg', 'watermarked_path': None,
+        'contact_url': None,
     }
 
 
@@ -458,6 +573,20 @@ def test_command_renders_pending_photos(capsys):
     assert 'watermark_photos: 2 rendered, 0 failed' in capsys.readouterr().out
     statuses = [c.args[1]['p_status'] for c in sb.rpc.call_args_list]
     assert statuses == ['ready', 'ready', 'purged']
+
+
+def test_command_rerender_keeps_each_photos_link():
+    rows = [{**ROW, 'external_contact_url': 'https://org.example'},
+            {**ROW, 'id': 'p2', 'owner_type': 'pelikat', 'external_contact_url': None}]
+    sb, _ = command_sb([rows])
+    found = {'width': 400, 'height': 200, 'detections': [{'box': [100, 160, 200, 200]}]}
+    with patch('apps.ai_photos.services.get_supabase_client', return_value=sb), \
+         patch('apps.ai_photos.services.read_bibs_from_bytes', return_value=found), \
+         patch('apps.ai_photos.services.render_watermark', wraps=watermark.render_watermark) as render:
+        call_command('watermark_photos', '--all', '--event', EVENT)
+    assert [c.args[2] for c in render.call_args_list] == ['https://org.example', None]
+    # Bibs are only looked up for a photo that gets a link.
+    assert [c.kwargs['avoid'] for c in render.call_args_list] == [[(0.25, 0.8, 0.5, 1.0)], ()]
 
 
 def test_command_counts_failures_and_pages(capsys):
