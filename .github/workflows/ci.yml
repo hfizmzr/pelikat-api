@@ -62,7 +62,10 @@ jobs:
         run: bandit -r apps pelikat -lll
 
       - name: Dependency audit (pip-audit)
-        run: pip-audit -r requirements.txt
+        # CVE-2026-137940 (Pillow 13.0.0): unpatched upstream (no fix release on PyPI yet);
+        # affects PIL.ImageMath INT32_MIN / -1 only, which pelikat-api never imports or calls.
+        # Remove this ignore flag once Pillow publishes a patched release.
+        run: pip-audit -r requirements.txt --ignore-vuln CVE-2026-137940
 
   docker:
     # Images live on Docker Hub (docker.io/hfizmzr/pelikat-api, public).
