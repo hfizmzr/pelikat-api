@@ -15,12 +15,15 @@ the only version runners can read.
 """
 
 import logging
+import re
 import time
+
+from django.conf import settings
 
 from pelikat.supabase import get_sb as get_supabase_client
 
 from .reader import read_bibs_from_bytes
-from .watermark import render_watermark
+from .watermark import link_text, render_watermark
 
 logger = logging.getLogger(__name__)
 
@@ -344,9 +347,50 @@ def watermarked_path_for(event_id: str, photo_id: str) -> str:
     return f'{event_id}/{photo_id}.jpg'
 
 
-def store_watermark(sb, photo: dict, event_id: str, image_bytes: bytes) -> str:
-    """Render the owner-name watermark, upload it and mark the photo ready."""
-    rendered = render_watermark(image_bytes, photo.get('owner_name'))
+def photo_link_url(photo: dict) -> str | None:
+    """
+    The link printed on a photo (migration 104): the one entered at upload,
+    else the event's public Pelikat page. A photographer who only left
+    instructions gets no link: Pelikat's page can't sell their photo.
+    """
+    if photo.get('contact_url'):
+        return photo['contact_url']
+    slug = photo.get('event_slug')
+    if photo.get('owner_type') == 'third_party' or not slug or not settings.PUBLIC_SITE_URL:
+        return None
+    return f'{settings.PUBLIC_SITE_URL}/events/{slug}'
+
+
+def bib_boxes(result: dict) -> list[tuple[float, ...]]:
+    """Every detected bib as (x1, y1, x2, y2) fractions of the frame, read or not."""
+    width, height = result.get('width'), result.get('height')
+    if not width or not height:
+        return []
+    return [(x1 / width, y1 / height, x2 / width, y2 / height)
+            for x1, y1, x2, y2 in (d['box'] for d in result.get('detections', []) if d.get('box'))]
+
+
+def drop_link_reads(result: dict, photo: dict) -> None:
+    """
+    Reprocessing a purged third-party photo reads its watermarked copy, where a
+    phone number in the printed link could pass for a bib. Removes reads of 4+
+    digits that are part of the link and lie along the top or bottom edge.
+    """
+    link_digits = re.sub(r'\D', '', link_text(photo_link_url(photo)))
+    height = result.get('height') or 0
+
+    def is_link(detection: dict) -> bool:
+        digits = re.sub(r'\D', '', detection.get('raw_text') or '')
+        box = detection.get('box')
+        return bool(len(digits) >= 4 and digits in link_digits and box
+                    and (box[1] < height * 0.1 or box[3] > height * 0.9))
+
+    result['detections'] = [d for d in result.get('detections', []) if not is_link(d)]
+
+
+def store_watermark(sb, photo: dict, event_id: str, image_bytes: bytes, avoid=()) -> str:
+    """Render the owner-name + link watermark, upload it and mark the photo ready."""
+    rendered = render_watermark(image_bytes, photo.get('owner_name'), photo_link_url(photo), avoid=avoid)
     path = watermarked_path_for(event_id, photo['photo_id'])
     sb.storage.from_(WATERMARKED_BUCKET).upload(
         path=path,
@@ -428,7 +472,8 @@ def process_photo(
     to photo_tags.
 
     `photo` is the event_photos part of a claimed queue item (photo_id,
-    owner_type, owner_name, original_path, watermarked_path). With it, the
+    owner_type, owner_name, original_path, watermarked_path, contact_url,
+    event_slug). With it, the
     watermarked copy is rendered and stored BEFORE the tags are written:
     if watermarking fails the photo fails as a whole, so a tagged photo
     always has a watermark (spec §3.3). Without it (direct callers), only
@@ -471,9 +516,11 @@ def process_photo(
     result['storage_path'] = storage_path
 
     rendered_now = has_photo and bucket == RACE_PHOTOS_BUCKET
+    if has_photo and not rendered_now:
+        drop_link_reads(result, photo)
     if rendered_now:
         try:
-            store_watermark(sb, photo, event_id, image_bytes)
+            store_watermark(sb, photo, event_id, image_bytes, avoid=bib_boxes(result))
         except Exception as e:  # noqa: BLE001 — per-photo graceful degrade (NFR09)
             error = f'Watermark failed: {e}'
             record_watermark_failure(sb, photo['photo_id'], error)
@@ -597,11 +644,12 @@ def finish_queue_item(item_id: str, outcome: str | None, error: str | None = Non
 
 
 def photo_from_item(item: dict) -> dict | None:
-    """The event_photos columns claim_photo_batch_items returns (migration 100)."""
+    """The event_photos columns claim_photo_batch_items returns (migrations 100, 104)."""
     if not item.get('photo_id'):
         return None
     return {key: item.get(key) for key in
-            ('photo_id', 'owner_type', 'owner_name', 'original_path', 'watermarked_path')}
+            ('photo_id', 'owner_type', 'owner_name', 'original_path', 'watermarked_path',
+             'contact_url', 'event_slug')}
 
 
 def run_queue_item(item: dict, *, sb=None, bib_indexes: BibIndexCache | None = None) -> dict:

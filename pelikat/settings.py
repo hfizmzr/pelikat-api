@@ -134,6 +134,10 @@ INTERNAL_API_KEY = os.environ.get('INTERNAL_API_KEY', '')
 if not INTERNAL_API_KEY:
     raise ImproperlyConfigured(
         'INTERNAL_API_KEY must be set (empty keys are rejected in all modes)')
+# Public pelikat-web origin (its NEXT_PUBLIC_APP_URL), printed on race photos as
+# <origin>/events/<slug>. Unset: photos without their own link print none, since
+# a wrong address can't be taken back once photos are shared.
+PUBLIC_SITE_URL = os.environ.get('PUBLIC_SITE_URL', '').strip().rstrip('/')
 DOCUMENT_ENCRYPTION_KEY = os.environ.get('DOCUMENT_ENCRYPTION_KEY', '')
 HITPAY_API_URL = os.environ.get('HITPAY_API_URL', '')
 HITPAY_API_KEY = os.environ.get('HITPAY_API_KEY', '')

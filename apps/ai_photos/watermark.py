@@ -3,14 +3,17 @@ Server-side photo watermarking (Track 5, FR-76).
 
 Every race photo a runner sees is a derivative rendered here: the owner's
 name ("Pelikat", the organizer's name or the photographer's) as diagonal,
-tiled text over the whole frame. No logo. The clean original never leaves
-the private race-photos bucket except through a paid HD unlock.
+tiled text over the whole frame, plus one link line at the bottom (or the top
+when a bib is in the way). No logo.
+The clean original never leaves the private race-photos bucket except through
+a paid HD unlock.
 
 The derivative is also a preview: downscaled to 2048 px on the long edge,
 JPEG q82, with no EXIF (drops GPS and camera serials).
 """
 
 import math
+import re
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -24,6 +27,12 @@ MAX_SOURCE_PIXELS = 80_000_000
 TEXT_FILL = (255, 255, 255, 40)      # ~16% white
 STROKE_FILL = (0, 0, 0, 28)          # thin dark edge so the text shows on light shots
 MAX_TEXT_LENGTH = 60
+# The link line has to be typed by hand from a shared photo, so it is far more
+# opaque than the tiles and never wider than the frame.
+LINK_FILL = (255, 255, 255, 215)
+LINK_STROKE_FILL = (0, 0, 0, 130)
+MAX_LINK_LENGTH = 60
+LINK_MAX_WIDTH_RATIO = 0.9
 
 _FONT_PATH = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
 
@@ -39,6 +48,20 @@ def watermark_text(owner_name: str | None) -> str:
     """Owner name on one line, trimmed; 'Pelikat' when empty."""
     text = ' '.join((owner_name or '').split())[:MAX_TEXT_LENGTH]
     return text or 'Pelikat'
+
+
+def link_text(url: str | None) -> str:
+    """
+    The link as printed: no https://, www. or trailing slash. A long link
+    loses its query first, then its path, so what is left can still be typed.
+    pelikat-web mirrors this in src/lib/photos.ts (printedLink) for the preview.
+    """
+    text = re.sub(r'^https?://(www\.)?', '', (url or '').strip(), flags=re.IGNORECASE).rstrip('/')
+    if len(text) > MAX_LINK_LENGTH:
+        text = re.split(r'[?#]', text, maxsplit=1)[0].rstrip('/')
+    if len(text) > MAX_LINK_LENGTH:
+        text = text.split('/', 1)[0]
+    return text[:MAX_LINK_LENGTH]
 
 
 def _font(size: int):
@@ -69,16 +92,16 @@ def _open(image_bytes: bytes, max_long_edge: int) -> Image.Image:
     return image
 
 
-def _stamp(text: str, font_size: int) -> Image.Image:
-    """The owner's name once, rotated: pasted many times by _tile_layer."""
+def _stamp(text: str, font_size: int, fill=TEXT_FILL, stroke_fill=STROKE_FILL) -> Image.Image:
+    """One line of outlined text on a transparent background, cropped to fit."""
     font = _font(font_size)
     stroke = max(1, font_size // 24)
     probe = ImageDraw.Draw(Image.new('RGBA', (1, 1)))
     left, top, right, bottom = probe.textbbox((0, 0), text, font=font, stroke_width=stroke)
     pad = stroke + 2
     stamp = Image.new('RGBA', (right - left + 2 * pad, bottom - top + 2 * pad), (0, 0, 0, 0))
-    ImageDraw.Draw(stamp).text((pad - left, pad - top), text, font=font, fill=TEXT_FILL,
-                               stroke_width=stroke, stroke_fill=STROKE_FILL)
+    ImageDraw.Draw(stamp).text((pad - left, pad - top), text, font=font, fill=fill,
+                               stroke_width=stroke, stroke_fill=stroke_fill)
     return stamp
 
 
@@ -132,10 +155,35 @@ def _composite_clipped(layer: Image.Image, stamp: Image.Image, x: int, y: int) -
     layer.alpha_composite(stamp, dest=(x + left, y + top), source=(left, top, right, bottom))
 
 
-def render_watermark(image_bytes: bytes, owner_name: str | None,
-                     *, max_long_edge: int = MAX_LONG_EDGE) -> Watermarked:
+def _draw_link(layer: Image.Image, text: str, avoid) -> None:
     """
-    Decode, orient (EXIF), downscale and watermark one photo.
+    One centred line, shrunk to fit the frame's width. It sits at the bottom,
+    or at the top when that covers less of the `avoid` boxes: a covered bib
+    can't be read by runners, nor by a later reprocess of this copy.
+    """
+    font_size = max(12, round(max(layer.size) / 52))
+    line = _stamp(text, font_size, LINK_FILL, LINK_STROKE_FILL)
+    limit = max(1, int(layer.width * LINK_MAX_WIDTH_RATIO))
+    if line.width > limit:
+        font_size = max(1, int(font_size * limit / line.width))
+        line = _stamp(text, font_size, LINK_FILL, LINK_STROKE_FILL)
+    x, margin = (layer.width - line.width) // 2, round(font_size * 0.8)
+
+    def covered(y: int) -> float:
+        return sum(max(0, min(x + line.width, x2 * layer.width) - max(x, x1 * layer.width))
+                   * max(0, min(y + line.height, y2 * layer.height) - max(y, y1 * layer.height))
+                   for x1, y1, x2, y2 in avoid)
+
+    y = min((layer.height - line.height - margin, margin), key=covered)
+    _composite_clipped(layer, line, x, y)
+
+
+def render_watermark(image_bytes: bytes, owner_name: str | None, link_url: str | None = None,
+                     *, avoid=(), max_long_edge: int = MAX_LONG_EDGE) -> Watermarked:
+    """
+    Decode, orient (EXIF), downscale and watermark one photo. Without a
+    link_url only the owner's name is drawn. `avoid` lists bib boxes as
+    (x1, y1, x2, y2) fractions of the frame for the link line to stay clear of.
     Raises ValueError for anything that isn't a readable image.
     """
     image = _open(image_bytes, max_long_edge)
@@ -145,8 +193,11 @@ def render_watermark(image_bytes: bytes, owner_name: str | None,
     image = ImageOps.exif_transpose(image).convert('RGB')
     width, height = image.size
 
-    composed = Image.alpha_composite(image.convert('RGBA'),
-                                     _tile_layer(width, height, watermark_text(owner_name)))
+    layer = _tile_layer(width, height, watermark_text(owner_name))
+    link = link_text(link_url)
+    if link:
+        _draw_link(layer, link, avoid)
+    composed = Image.alpha_composite(image.convert('RGBA'), layer)
 
     out = BytesIO()
     # No exif= argument: the derivative carries no metadata at all.

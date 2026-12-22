@@ -15,7 +15,8 @@ from django.core.management.base import BaseCommand, CommandError
 from apps.ai_photos import services
 
 PAGE_SIZE = 200
-COLUMNS = 'id, event_id, owner_type, owner_name, original_path, watermarked_path, watermark_status'
+COLUMNS = ('id, event_id, owner_type, owner_name, original_path, watermarked_path, watermark_status, '
+           'external_contact_url, events!event_id(slug)')
 
 
 def select_photos(sb, statuses: list[str] | None, event_id: str | None, after_id: str | None):
@@ -37,6 +38,8 @@ def watermark_one(sb, row: dict) -> str | None:
         'owner_name': row['owner_name'],
         'original_path': row['original_path'],
         'watermarked_path': row.get('watermarked_path'),
+        'contact_url': row.get('external_contact_url'),
+        'event_slug': (row.get('events') or {}).get('slug'),
     }
     try:
         image_bytes = sb.storage.from_(services.RACE_PHOTOS_BUCKET).download(row['original_path'])
