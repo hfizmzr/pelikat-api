@@ -18,12 +18,10 @@ import logging
 import re
 import time
 
-from django.conf import settings
-
 from pelikat.supabase import get_sb as get_supabase_client
 
-from .reader import read_bibs_from_bytes
-from .watermark import link_text, render_watermark
+from .reader import best_read, read_bibs_from_bytes
+from .watermark import link_strips, link_text, render_watermark
 
 logger = logging.getLogger(__name__)
 
@@ -347,20 +345,6 @@ def watermarked_path_for(event_id: str, photo_id: str) -> str:
     return f'{event_id}/{photo_id}.jpg'
 
 
-def photo_link_url(photo: dict) -> str | None:
-    """
-    The link printed on a photo (migration 104): the one entered at upload,
-    else the event's public Pelikat page. A photographer who only left
-    instructions gets no link: Pelikat's page can't sell their photo.
-    """
-    if photo.get('contact_url'):
-        return photo['contact_url']
-    slug = photo.get('event_slug')
-    if photo.get('owner_type') == 'third_party' or not slug or not settings.PUBLIC_SITE_URL:
-        return None
-    return f'{settings.PUBLIC_SITE_URL}/events/{slug}'
-
-
 def bib_boxes(result: dict) -> list[tuple[float, ...]]:
     """Every detected bib as (x1, y1, x2, y2) fractions of the frame, read or not."""
     width, height = result.get('width'), result.get('height')
@@ -373,24 +357,37 @@ def bib_boxes(result: dict) -> list[tuple[float, ...]]:
 def drop_link_reads(result: dict, photo: dict) -> None:
     """
     Reprocessing a purged third-party photo reads its watermarked copy, where a
-    phone number in the printed link could pass for a bib. Removes reads of 4+
-    digits that are part of the link and lie along the top or bottom edge.
+    phone number in the printed link could pass for a bib. Removes a read only
+    when its 4+ digits are part of the link AND its text is as small as the
+    link line and sits where that line is printed, so a real bib with the same
+    digits is kept.
     """
-    link_digits = re.sub(r'\D', '', link_text(photo_link_url(photo)))
-    height = result.get('height') or 0
+    width, height = result.get('width'), result.get('height')
+    text = link_text(photo.get('contact_url'))
+    link_digits = re.sub(r'\D', '', text)
+    if not width or not height or not link_digits:
+        return
+    strips = link_strips((width, height), text)
 
     def is_link(detection: dict) -> bool:
         digits = re.sub(r'\D', '', detection.get('raw_text') or '')
-        box = detection.get('box')
-        return bool(len(digits) >= 4 and digits in link_digits and box
-                    and (box[1] < height * 0.1 or box[3] > height * 0.9))
+        box = detection.get('text_box')
+        if len(digits) < 4 or digits not in link_digits or not box:
+            return False
+        middle = (box[1] + box[3]) / 2
+        return any(y1 <= middle <= y2 and box[3] - box[1] <= 1.5 * (y2 - y1)
+                   and box[0] >= x1 - (y2 - y1) and box[2] <= x2 + (y2 - y1)
+                   for x1, y1, x2, y2 in strips)
 
-    result['detections'] = [d for d in result.get('detections', []) if not is_link(d)]
+    detections = result.get('detections', [])
+    kept = [d for d in detections if not is_link(d)]
+    if len(kept) < len(detections):
+        result.update(best_read(kept), detections=kept)
 
 
 def store_watermark(sb, photo: dict, event_id: str, image_bytes: bytes, avoid=()) -> str:
     """Render the owner-name + link watermark, upload it and mark the photo ready."""
-    rendered = render_watermark(image_bytes, photo.get('owner_name'), photo_link_url(photo), avoid=avoid)
+    rendered = render_watermark(image_bytes, photo.get('owner_name'), photo.get('contact_url'), avoid=avoid)
     path = watermarked_path_for(event_id, photo['photo_id'])
     sb.storage.from_(WATERMARKED_BUCKET).upload(
         path=path,
@@ -472,9 +469,8 @@ def process_photo(
     to photo_tags.
 
     `photo` is the event_photos part of a claimed queue item (photo_id,
-    owner_type, owner_name, original_path, watermarked_path, contact_url,
-    event_slug). With it, the
-    watermarked copy is rendered and stored BEFORE the tags are written:
+    owner_type, owner_name, original_path, watermarked_path, contact_url).
+    With it, the watermarked copy is rendered and stored BEFORE the tags are written:
     if watermarking fails the photo fails as a whole, so a tagged photo
     always has a watermark (spec §3.3). Without it (direct callers), only
     tags are written.
@@ -649,7 +645,7 @@ def photo_from_item(item: dict) -> dict | None:
         return None
     return {key: item.get(key) for key in
             ('photo_id', 'owner_type', 'owner_name', 'original_path', 'watermarked_path',
-             'contact_url', 'event_slug')}
+             'contact_url')}
 
 
 def run_queue_item(item: dict, *, sb=None, bib_indexes: BibIndexCache | None = None) -> dict:

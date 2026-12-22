@@ -74,8 +74,11 @@ docker compose -f docker-compose.prod.yml up --build
 Both compose files start two services: `api` (gunicorn / runserver) and
 `photo-worker` (`python manage.py run_photo_worker`), which processes queued
 photo batches in the background. Run exactly one `photo-worker`. It needs
-migrations `087_photo_batches_queue` and `088_photo_tags_review_provenance`
-(pelikat-web) applied.
+migrations `087_photo_batches_queue`, `088_photo_tags_review_provenance` and
+`100_watermarked_photos_bundles_ownership` (pelikat-web) applied.
+
+Links printed on photos also need migration `104_photo_links`, applied before
+the worker starts. Without it no link is printed and no error is shown.
 
 ## Tests
 

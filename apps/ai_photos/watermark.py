@@ -3,8 +3,8 @@ Server-side photo watermarking (Track 5, FR-76).
 
 Every race photo a runner sees is a derivative rendered here: the owner's
 name ("Pelikat", the organizer's name or the photographer's) as diagonal,
-tiled text over the whole frame, plus one link line at the bottom (or the top
-when a bib is in the way). No logo.
+tiled text over the whole frame, plus the link entered at upload, if any, as
+one line at the bottom (or the top when a bib is in the way). No logo.
 The clean original never leaves the private race-photos bucket except through
 a paid HD unlock.
 
@@ -31,7 +31,9 @@ MAX_TEXT_LENGTH = 60
 # opaque than the tiles and never wider than the frame.
 LINK_FILL = (255, 255, 255, 215)
 LINK_STROKE_FILL = (0, 0, 0, 130)
-MAX_LINK_LENGTH = 60
+# Past the first a link loses its query, past the second its path too.
+MAX_LINK_WITH_QUERY = 60
+MAX_LINK_LENGTH = 100
 LINK_MAX_WIDTH_RATIO = 0.9
 
 _FONT_PATH = '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf'
@@ -53,11 +55,12 @@ def watermark_text(owner_name: str | None) -> str:
 def link_text(url: str | None) -> str:
     """
     The link as printed: no https://, www. or trailing slash. A long link
-    loses its query first, then its path, so what is left can still be typed.
+    loses its query first and only a very long one its path, so what is left
+    can still be typed and still opens the right page.
     pelikat-web mirrors this in src/lib/photos.ts (printedLink) for the preview.
     """
     text = re.sub(r'^https?://(www\.)?', '', (url or '').strip(), flags=re.IGNORECASE).rstrip('/')
-    if len(text) > MAX_LINK_LENGTH:
+    if len(text) > MAX_LINK_WITH_QUERY:
         text = re.split(r'[?#]', text, maxsplit=1)[0].rstrip('/')
     if len(text) > MAX_LINK_LENGTH:
         text = text.split('/', 1)[0]
@@ -155,26 +158,41 @@ def _composite_clipped(layer: Image.Image, stamp: Image.Image, x: int, y: int) -
     layer.alpha_composite(stamp, dest=(x + left, y + top), source=(left, top, right, bottom))
 
 
-def _draw_link(layer: Image.Image, text: str, avoid) -> None:
-    """
-    One centred line, shrunk to fit the frame's width. It sits at the bottom,
-    or at the top when that covers less of the `avoid` boxes: a covered bib
-    can't be read by runners, nor by a later reprocess of this copy.
-    """
-    font_size = max(12, round(max(layer.size) / 52))
+def _link_line(size: tuple[int, int], text: str) -> tuple[Image.Image, int, tuple[int, int]]:
+    """The link as one centred line that fits the frame: image, x, (bottom y, top y)."""
+    width, height = size
+    font_size = max(12, round(max(size) / 52))
     line = _stamp(text, font_size, LINK_FILL, LINK_STROKE_FILL)
-    limit = max(1, int(layer.width * LINK_MAX_WIDTH_RATIO))
+    limit = max(1, int(width * LINK_MAX_WIDTH_RATIO))
     if line.width > limit:
         font_size = max(1, int(font_size * limit / line.width))
         line = _stamp(text, font_size, LINK_FILL, LINK_STROKE_FILL)
-    x, margin = (layer.width - line.width) // 2, round(font_size * 0.8)
+    margin = round(font_size * 0.8)
+    return line, (width - line.width) // 2, (height - line.height - margin, margin)
+
+
+def link_strips(size: tuple[int, int], text: str) -> list[tuple[int, int, int, int]]:
+    """The two places (x1, y1, x2, y2) a watermarked copy of this size can have its link."""
+    if not text:
+        return []
+    line, x, ys = _link_line(size, text)
+    return [(x, y, x + line.width, y + line.height) for y in ys]
+
+
+def _draw_link(layer: Image.Image, text: str, avoid) -> None:
+    """
+    Draws the link at the bottom, or at the top when that covers less of the
+    `avoid` boxes: a covered bib can't be read by runners, nor by a later
+    reprocess of this copy.
+    """
+    line, x, ys = _link_line(layer.size, text)
 
     def covered(y: int) -> float:
         return sum(max(0, min(x + line.width, x2 * layer.width) - max(x, x1 * layer.width))
                    * max(0, min(y + line.height, y2 * layer.height) - max(y, y1 * layer.height))
                    for x1, y1, x2, y2 in avoid)
 
-    y = min((layer.height - line.height - margin, margin), key=covered)
+    y = min(ys, key=covered)
     _composite_clipped(layer, line, x, y)
 
 

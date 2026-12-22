@@ -45,8 +45,6 @@ services:
       - HMAC_SECRET=${HMAC_SECRET:?HMAC_SECRET not set in Portainer stack env}
       # INTERNAL_API_KEY is required at boot — fail fast if Portainer env lacks it
       - INTERNAL_API_KEY=${INTERNAL_API_KEY:?INTERNAL_API_KEY not set in Portainer stack env}
-      # Public web address printed on race photos; empty prints no Pelikat link
-      - PUBLIC_SITE_URL=${PUBLIC_SITE_URL:-}
       # Log verbosity (settings.py LOGGING); default INFO, DEBUG opt-in in Portainer
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       # Supabase
@@ -135,8 +133,6 @@ services:
       - DB_SSLMODE=${DB_SSLMODE:-require}
       - DB_CONN_MAX_AGE=${DB_CONN_MAX_AGE:-60}
       - INTERNAL_API_KEY=${INTERNAL_API_KEY:?INTERNAL_API_KEY not set in Portainer stack env}
-      # Public web address printed on race photos; empty prints no Pelikat link
-      - PUBLIC_SITE_URL=${PUBLIC_SITE_URL:-}
       # Log verbosity (settings.py LOGGING); default INFO, DEBUG opt-in in Portainer
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - SUPABASE_URL=${SUPABASE_URL:-}

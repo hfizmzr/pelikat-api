@@ -1,5 +1,6 @@
 """
-Render watermarked copies without re-reading bibs (Track 5, migration 100).
+Render watermarked copies without changing bib tags (Track 5, migration 100).
+Bibs are only looked up to keep the printed link off them.
 
     python manage.py watermark_photos --pending            # after deploy: photos backfilled by 100
     python manage.py watermark_photos --failed --event <id>
@@ -16,7 +17,7 @@ from apps.ai_photos import services
 
 PAGE_SIZE = 200
 COLUMNS = ('id, event_id, owner_type, owner_name, original_path, watermarked_path, watermark_status, '
-           'external_contact_url, events!event_id(slug)')
+           'external_contact_url')
 
 
 def select_photos(sb, statuses: list[str] | None, event_id: str | None, after_id: str | None):
@@ -39,7 +40,6 @@ def watermark_one(sb, row: dict) -> str | None:
         'original_path': row['original_path'],
         'watermarked_path': row.get('watermarked_path'),
         'contact_url': row.get('external_contact_url'),
-        'event_slug': (row.get('events') or {}).get('slug'),
     }
     try:
         image_bytes = sb.storage.from_(services.RACE_PHOTOS_BUCKET).download(row['original_path'])
@@ -62,7 +62,10 @@ def watermark_one(sb, row: dict) -> str | None:
         return error
 
     try:
-        services.store_watermark(sb, photo, row['event_id'], image_bytes)
+        avoid = ()
+        if photo['contact_url']:
+            avoid = services.bib_boxes(services.read_bibs_from_bytes(image_bytes))
+        services.store_watermark(sb, photo, row['event_id'], image_bytes, avoid=avoid)
     except Exception as exc:  # noqa: BLE001 — one bad photo must not stop the run
         error = f'Watermark failed: {exc}'
         services.record_watermark_failure(sb, row['id'], error)
@@ -73,7 +76,7 @@ def watermark_one(sb, row: dict) -> str | None:
 
 
 class Command(BaseCommand):
-    help = 'Render watermarked copies of race photos (no bib reading)'
+    help = 'Render watermarked copies of race photos (bib tags stay as they are)'
 
     def add_arguments(self, parser):
         which = parser.add_mutually_exclusive_group(required=True)
