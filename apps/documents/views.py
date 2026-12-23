@@ -306,7 +306,7 @@ def decrypt_bank_view(request):
                 "account_number": account_number,
                 "error": None,
             })
-        except ValueError:
+        except (ValueError, TypeError):
             logger.warning("bank account decrypt failed for organizer %s", organizer_id)
             results.append({
                 "organizer_id": organizer_id,

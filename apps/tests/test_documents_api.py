@@ -592,6 +592,28 @@ class TestDecryptBankEndpoint:
             {"organizer_id": OTHER, "account_number": "9876543210", "error": None},
         ]
 
+    def test_malformed_envelope_field_types_isolated_per_item(self):
+        env_valid = services.encrypt_bank_account("1122334455", OTHER)
+        malformed_envelopes = [
+            json.dumps({"ver": 2, "ct": None, "tag": "AA==", "iv": "AA=="}),
+            json.dumps({"ver": 2, "ct": "AA==", "tag": ["bad"], "iv": "AA=="}),
+            json.dumps({"ver": 2, "ct": "AA==", "tag": "AA==", "iv": 123}),
+        ]
+        r = self._post(
+            {
+                "items": [
+                    *[{"organizer_id": USER, "bank_account_no_encrypted": env} for env in malformed_envelopes],
+                    {"organizer_id": OTHER, "bank_account_no_encrypted": env_valid},
+                ]
+            },
+            _h(),
+        )
+        assert r.status_code == 200
+        assert r.json()["results"] == [
+            *[{"organizer_id": USER, "account_number": None, "error": "decryption_failed"} for _ in malformed_envelopes],
+            {"organizer_id": OTHER, "account_number": "1122334455", "error": None},
+        ]
+
     def test_rejects_invalid_batch_payloads(self, monkeypatch):
         assert self._post([], _h()).status_code == 400
         assert self._post({}, _h()).status_code == 400
