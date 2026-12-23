@@ -20,6 +20,7 @@ from .services import (
     MAX_UPLOAD_BYTES,
     _encrypt_ic_number,
     assert_image_dimensions,
+    decrypt_bank_account,
     decrypt_repc_proof,
     delete_document,
     delete_repc_proofs,
@@ -42,6 +43,7 @@ logger = logging.getLogger(__name__)
 _THROTTLES = [UserScopedRateThrottle]
 _PASSPORT_RE = r"^[A-Za-z0-9]{5,15}$"
 _BANK_ACCOUNT_RE = r"^[0-9]{6,25}$"
+MAX_DECRYPT_BANK_ITEMS = 1000
 
 
 def _canonical_uuid(value) -> str:
@@ -258,6 +260,61 @@ def encrypt_bank_view(request):
         "status": "ok",
         "bank_account_no_encrypted": encrypt_bank_account(normalized, str(organizer_id)),
     }, status=201)
+
+
+@api_view(["POST"])
+@throttle_classes([])
+def decrypt_bank_view(request):
+    """
+    POST /ai/documents/decrypt-bank (JSON)
+
+      {"items": [{"organizer_id": uuid, "bank_account_no_encrypted": v2_envelope}, ...]}
+
+    Internal-key-only batch endpoint used by the admin-gated payout CSV export.
+    Skips UserScopedRateThrottle so batch exports never hit the 10/h IC upload cap.
+    Returns per-item failures without failing the whole batch or leaking ciphertext.
+    """
+    data = request.data if isinstance(request.data, dict) else {}
+    items = data.get("items")
+
+    if not isinstance(items, list):
+        return Response({"error": "items must be a list"}, status=400)
+    if len(items) > MAX_DECRYPT_BANK_ITEMS:
+        return Response({"error": f"items cannot exceed {MAX_DECRYPT_BANK_ITEMS}"}, status=400)
+
+    results = []
+    for item in items:
+        if not isinstance(item, dict):
+            results.append({"organizer_id": None, "account_number": None, "error": "invalid_item"})
+            continue
+
+        organizer_id = item.get("organizer_id")
+        envelope = item.get("bank_account_no_encrypted")
+
+        if not _is_uuid(organizer_id) or not isinstance(envelope, str) or not envelope.strip():
+            results.append({
+                "organizer_id": organizer_id if isinstance(organizer_id, str) else None,
+                "account_number": None,
+                "error": "invalid_item",
+            })
+            continue
+
+        try:
+            account_number = decrypt_bank_account(envelope, organizer_id)
+            results.append({
+                "organizer_id": organizer_id,
+                "account_number": account_number,
+                "error": None,
+            })
+        except (ValueError, TypeError):
+            logger.warning("bank account decrypt failed for organizer %s", organizer_id)
+            results.append({
+                "organizer_id": organizer_id,
+                "account_number": None,
+                "error": "decryption_failed",
+            })
+
+    return Response({"status": "ok", "results": results}, status=200)
 
 
 @api_view(["POST"])

@@ -144,7 +144,7 @@ def _unseal(envelope: bytes | str, key: bytes, aad: bytes) -> bytes:
     try:
         ciphertext = base64.b64decode(env["ct"]) + base64.b64decode(env["tag"])
         return AESGCM(key).decrypt(base64.b64decode(env["iv"]), ciphertext, aad)
-    except (ValueError, KeyError, InvalidTag):
+    except (ValueError, TypeError, KeyError, InvalidTag):
         raise ValueError("decryption failed: wrong key or tampered ciphertext")
 
 
