@@ -545,3 +545,65 @@ class TestEncryptBankEndpoint:
         assert post(other) == 201
         assert post(USER) == 429
         cache.clear()
+
+
+@pytest.mark.security
+class TestDecryptBankEndpoint:
+    """Batch /ai/documents/decrypt-bank endpoint (UAT #36)."""
+
+    def _post(self, payload, headers=None):
+        return Client().post(
+            "/ai/documents/decrypt-bank",
+            data=json.dumps(payload),
+            content_type="application/json",
+            **(headers or {}),
+        )
+
+    def test_no_key_401(self):
+        r = self._post({"items": []})
+        assert r.status_code == 401
+
+    def test_batch_decrypts_valid_and_isolates_failures(self):
+        env_leading_zero = services.encrypt_bank_account("001234567890", USER)
+        env_other_org = services.encrypt_bank_account("9876543210", OTHER)
+        r = self._post(
+            {
+                "items": [
+                    {"organizer_id": USER, "bank_account_no_encrypted": env_leading_zero},
+                    # Mismatched organizer_id (AAD mismatch) must fail per-item
+                    {"organizer_id": USER, "bank_account_no_encrypted": env_other_org},
+                    {"organizer_id": "not-a-uuid", "bank_account_no_encrypted": env_leading_zero},
+                    {"organizer_id": OTHER, "bank_account_no_encrypted": ""},
+                    "not-a-dict",
+                    {"organizer_id": OTHER, "bank_account_no_encrypted": env_other_org},
+                ]
+            },
+            _h(),
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["status"] == "ok"
+        assert body["results"] == [
+            {"organizer_id": USER, "account_number": "001234567890", "error": None},
+            {"organizer_id": USER, "account_number": None, "error": "decryption_failed"},
+            {"organizer_id": "not-a-uuid", "account_number": None, "error": "invalid_item"},
+            {"organizer_id": OTHER, "account_number": None, "error": "invalid_item"},
+            {"organizer_id": None, "account_number": None, "error": "invalid_item"},
+            {"organizer_id": OTHER, "account_number": "9876543210", "error": None},
+        ]
+
+    def test_rejects_invalid_batch_payloads(self, monkeypatch):
+        assert self._post([], _h()).status_code == 400
+        assert self._post({}, _h()).status_code == 400
+        assert self._post({"items": "nope"}, _h()).status_code == 400
+        monkeypatch.setattr(views, "MAX_DECRYPT_BANK_ITEMS", 1)
+        r = self._post(
+            {
+                "items": [
+                    {"organizer_id": USER, "bank_account_no_encrypted": "a"},
+                    {"organizer_id": OTHER, "bank_account_no_encrypted": "b"},
+                ]
+            },
+            _h(),
+        )
+        assert r.status_code == 400
