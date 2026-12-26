@@ -215,6 +215,54 @@ def _handle_verified_event(sb, event_type: str, data: dict) -> None:
             'last_webhook_payload': data,
         }).eq('provider_request_id', data.get('id')).execute()
         logger.warning('HitPay payment request %s failed (%s)', data.get('id'), reason)
+    elif (event_type in ('charge.updated', 'payment_request.refunded', 'refund.created')
+          and str(data.get('status') or '').lower() in ('refunded', 'partially_refunded', 'succeeded')):
+        _sync_refund_webhook(sb, event_type, data)
+
+
+def _sync_refund_webhook(sb, event_type: str, data: dict) -> None:
+    """Sync manual HitPay Dashboard refunds back into Supabase idempotently."""
+    payment_id = data.get('payment_id') or (data.get('id') if event_type == 'charge.updated' else None)
+    pr_id = data.get('payment_request_id')
+    rows = []
+    if payment_id:
+        res = (sb.table('payments')
+               .select('provider_request_id,amount,refunded_amount,status')
+               .eq('provider_payment_id', payment_id)
+               .is_('parent_payment_id', 'null')
+               .limit(1).execute())
+        rows = res.data if isinstance(res.data, list) else []
+    if not rows and pr_id:
+        res = (sb.table('payments')
+               .select('provider_request_id,amount,refunded_amount,status')
+               .eq('provider_request_id', pr_id)
+               .limit(1).execute())
+        rows = res.data if isinstance(res.data, list) else []
+    if not rows:
+        logger.warning('Refund webhook %s could not match a payment row (payment_id=%s, pr_id=%s)',
+                       event_type, payment_id, pr_id)
+        return
+    row = rows[0]
+    raw_amount = data.get('amount_refunded') or data.get('refunded_amount') or data.get('amount')
+    if raw_amount is None:
+        logger.warning('Refund webhook %s missing amount (pr_id=%s)',
+                       event_type, row.get('provider_request_id'))
+        return
+    try:
+        incoming = Decimal(str(raw_amount))
+        already = Decimal(str(row.get('refunded_amount') or 0))
+    except (InvalidOperation, TypeError):
+        logger.warning('Refund webhook %s invalid amount %r', event_type, raw_amount)
+        return
+    delta = (incoming - already).quantize(Decimal('0.01'))
+    if delta <= Decimal('0.01'):
+        return
+    sb.rpc('apply_payment_refund', {
+        'p_provider_request_id': row['provider_request_id'],
+        'p_refund_amount': f'{delta:.2f}',
+        'p_refund_id': data.get('id') if event_type != 'charge.updated' else None,
+        'p_actor_id': None,
+    }).execute()
 
 
 def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[int, dict]:
@@ -1044,8 +1092,32 @@ def _validated_refund_amount(amount: str | None, stored_amount: str,
     return f'{refund_amount:.2f}', None
 
 
-def refund_payment(provider_request_id: str, amount: str | None) -> tuple[int, dict]:
-    """Refund a completed payment, refusing manual-disbursement rails."""
+def _release_refund_claims(sb, provider_request_id: str, parent_id: str | None) -> None:
+    sb.table('payments').update({'refund_blocked_reason': None}) \
+        .eq('provider_request_id', provider_request_id) \
+        .eq('refund_blocked_reason', 'refund_in_progress').execute()
+    if parent_id:
+        sb.table('payments').update({'refund_blocked_reason': None}) \
+            .eq('id', parent_id) \
+            .eq('refund_blocked_reason', 'refund_in_progress').execute()
+
+
+def _mark_refund_unknown(sb, provider_request_id: str, parent_id: str | None) -> None:
+    sb.table('payments').update({
+        'refund_blocked_reason': 'refund_unknown',
+    }).eq('provider_request_id', provider_request_id) \
+      .eq('refund_blocked_reason', 'refund_in_progress').execute()
+    if parent_id:
+        sb.table('payments').update({
+            'refund_blocked_reason': 'refund_unknown',
+        }).eq('id', parent_id) \
+          .eq('refund_blocked_reason', 'refund_in_progress').execute()
+
+
+def refund_payment(provider_request_id: str, amount: str | None,
+                   actor_id: str | None = None) -> tuple[int, dict]:
+    """Refund a completed payment in full, refusing manual-disbursement rails,
+    partial refunds, and already queued/disbursed payout rows."""
     sb = get_sb()
     result = (sb.table('payments').select('*')
               .eq('provider_request_id', provider_request_id)
@@ -1054,6 +1126,27 @@ def refund_payment(provider_request_id: str, amount: str | None) -> tuple[int, d
     if not rows:
         return 404, {'error': 'Payment not found'}
     payment = rows[0]
+
+    if payment.get('settlement_status') in ('queued', 'disbursed'):
+        return 409, {
+            'error': 'Cannot refund a payment that is already queued or disbursed in a payout batch',
+        }
+
+    if payment.get('order_type') == 'merch_checkout':
+        children_res = (sb.table('payments')
+                        .select('id,status,settlement_status')
+                        .eq('parent_payment_id', payment['id'])
+                        .execute())
+        children = children_res.data if isinstance(children_res.data, list) else []
+        for child in children:
+            if child.get('settlement_status') in ('queued', 'disbursed'):
+                return 409, {
+                    'error': 'Cannot refund a checkout with an order already queued or disbursed in a payout batch',
+                }
+            if child.get('status') in ('refunded', 'partially_refunded'):
+                return 409, {
+                    'error': 'Cannot refund the whole checkout after an individual order has already been refunded',
+                }
 
     if payment.get('payment_rail') in NONREFUNDABLE_RAILS:
         sb.table('payments').update({
@@ -1102,6 +1195,24 @@ def refund_payment(provider_request_id: str, amount: str | None) -> tuple[int, d
             'refund_blocked_reason': 'refund_in_progress',
         }
 
+    # Serialize split merch_checkout child refunds on the shared parent row
+    # so two organizers cannot concurrently refund against the same charge.
+    parent_id = payment.get('parent_payment_id')
+    if parent_id:
+        parent_claim = (sb.table('payments')
+                        .update({'refund_blocked_reason': 'refund_in_progress'})
+                        .eq('id', parent_id)
+                        .is_('refund_blocked_reason', 'null')
+                        .execute())
+        if not (parent_claim.data or []):
+            sb.table('payments').update({'refund_blocked_reason': None}) \
+                .eq('provider_request_id', provider_request_id) \
+                .eq('refund_blocked_reason', 'refund_in_progress').execute()
+            return 409, {
+                'error': 'already refunded or refund already in progress',
+                'refund_blocked_reason': 'refund_in_progress',
+            }
+
     # CodeRabbit Major (refund race): the validation read must happen AFTER
     # winning the claim — a concurrent winner may already have bumped
     # refunded_amount before this request claimed the row. Re-fetch the
@@ -1114,75 +1225,56 @@ def refund_payment(provider_request_id: str, amount: str | None) -> tuple[int, d
     refund_amount, amount_error = _validated_refund_amount(
         amount, payment['amount'], payment.get('refunded_amount'))
     if amount_error or refund_amount is None:
-        # Validation failed post-claim — release the claim (inverse of the
-        # guarded update above) and never forward to HitPay.
-        sb.table('payments').update({'refund_blocked_reason': None}) \
-            .eq('provider_request_id', provider_request_id) \
-            .eq('refund_blocked_reason', 'refund_in_progress').execute()
+        _release_refund_claims(sb, provider_request_id, parent_id)
         return 422, {'error': amount_error or 'Invalid refund amount'}
 
+    # Decision 3.A: enforce full refunds only across all order types.
+    stored = Decimal(str(payment['amount']))
+    already_refunded = Decimal(str(payment.get('refunded_amount') or 0))
+    remaining = stored - already_refunded
+    if amount is not None and Decimal(refund_amount) < remaining - Decimal('0.01'):
+        _release_refund_claims(sb, provider_request_id, parent_id)
+        return 422, {'error': 'Only full refunds are supported'}
+
     try:
-        refund = create_refund(payment['provider_payment_id'], refund_amount)
+        refund = create_refund(
+            payment['provider_payment_id'],
+            refund_amount,
+            idempotency_key=f'refund:{provider_request_id}',
+        )
     except HitPayError as exc:
         if exc.status is not None and exc.status < 500:
-            # HitPay rejected the refund outright — no outcome ambiguity,
-            # release the claim so a corrected retry can claim again.
             logger.warning('Refund rejected by HitPay for %s', provider_request_id)
-            sb.table('payments').update({'refund_blocked_reason': None}) \
-                .eq('provider_request_id', provider_request_id).execute()
+            _release_refund_claims(sb, provider_request_id, parent_id)
             return 502, {'error': 'Refund failed at HitPay'}
-        # 5xx/timeouts/transport errors: the refund outcome is UNKNOWN.
-        # Keep the claim but under a distinct marker (never surfaced as
-        # auto-refundable) so reconciliation/manual review resolves truth.
         logger.exception(
             'Refund at HitPay failed with unknown outcome for %s — claim '
             'kept as refund_unknown for reconciliation',
             provider_request_id)
-        sb.table('payments').update({
-            'refund_blocked_reason': 'refund_unknown',
-        }).eq('provider_request_id', provider_request_id) \
-          .eq('refund_blocked_reason', 'refund_in_progress').execute()
+        _mark_refund_unknown(sb, provider_request_id, parent_id)
         return 502, {'error': 'Refund failed at HitPay'}
     except Exception:
-        # Transport failure (timeout, DNS, …) — outcome unknown; same
-        # reconciliation path. The detail is logged server-side without
-        # secrets; the caller gets a stable generic body.
         logger.exception(
             'Refund request to HitPay failed mid-flight for %s — claim '
             'kept as refund_unknown', provider_request_id)
-        sb.table('payments').update({
-            'refund_blocked_reason': 'refund_unknown',
-        }).eq('provider_request_id', provider_request_id) \
-          .eq('refund_blocked_reason', 'refund_in_progress').execute()
+        _mark_refund_unknown(sb, provider_request_id, parent_id)
         return 502, {'error': 'Refund failed at HitPay'}
 
-    # 062: refunded_amount is cumulative; status derives from the FULL
-    # remaining balance, not just this refund vs the total.
-    stored = Decimal(str(payment['amount']))
-    already_refunded = Decimal(str(payment.get('refunded_amount') or 0))
     total_refunded = already_refunded + Decimal(refund_amount)
     new_status = ('refunded' if total_refunded >= stored - Decimal('0.01')
                   else 'partially_refunded')
-    sb.table('payments').update({
-        'status': new_status,
-        'refunded_amount': f'{total_refunded:.2f}',
-        'refund_blocked_reason': None,
-    }).eq('provider_request_id', provider_request_id).execute()
-
-    sb.table('audit_log').insert({
-        'action': 'payment_refunded',
-        'target_id': (payment.get('registration_id')
-                      or payment.get('merch_checkout_id')
-                      or payment.get('merch_order_id')
-                      or payment.get('organizer_id')),
-        'metadata': {
-            'provider_request_id': provider_request_id,
-            'amount': refund_amount,
-            'payment_rail': payment.get('payment_rail'),
-        },
+    sb.rpc('apply_payment_refund', {
+        'p_provider_request_id': provider_request_id,
+        'p_refund_amount': refund_amount,
+        'p_refund_id': refund.get('id'),
+        'p_actor_id': actor_id,
     }).execute()
 
-    return 200, {'status': new_status, 'refund_id': refund.get('id')}
+    return 200, {
+        'status': new_status,
+        'refund_id': refund.get('id'),
+        'refunded_amount': f'{total_refunded:.2f}',
+    }
 
 
 # ── RECONCILE ────────────────────────────────────────────────
