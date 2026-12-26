@@ -215,8 +215,12 @@ def _handle_verified_event(sb, event_type: str, data: dict) -> None:
             'last_webhook_payload': data,
         }).eq('provider_request_id', data.get('id')).execute()
         logger.warning('HitPay payment request %s failed (%s)', data.get('id'), reason)
-    elif (event_type in ('charge.updated', 'payment_request.refunded', 'refund.created')
-          and str(data.get('status') or '').lower() in ('refunded', 'partially_refunded', 'succeeded')):
+    elif (
+        (event_type == 'charge.updated'
+         and str(data.get('status') or '').lower() in ('refunded', 'partially_refunded'))
+        or (event_type in ('payment_request.refunded', 'refund.created')
+            and str(data.get('status') or '').lower() in ('refunded', 'partially_refunded', 'succeeded'))
+    ):
         _sync_refund_webhook(sb, event_type, data)
 
 
@@ -243,7 +247,10 @@ def _sync_refund_webhook(sb, event_type: str, data: dict) -> None:
                        event_type, payment_id, pr_id)
         return
     row = rows[0]
-    raw_amount = data.get('amount_refunded') or data.get('refunded_amount') or data.get('amount')
+    if event_type == 'charge.updated':
+        raw_amount = data.get('amount_refunded') or data.get('refunded_amount')
+    else:
+        raw_amount = data.get('amount_refunded') or data.get('refunded_amount') or data.get('amount')
     if raw_amount is None:
         logger.warning('Refund webhook %s missing amount (pr_id=%s)',
                        event_type, row.get('provider_request_id'))
@@ -1263,12 +1270,26 @@ def refund_payment(provider_request_id: str, amount: str | None,
     total_refunded = already_refunded + Decimal(refund_amount)
     new_status = ('refunded' if total_refunded >= stored - Decimal('0.01')
                   else 'partially_refunded')
-    sb.rpc('apply_payment_refund', {
-        'p_provider_request_id': provider_request_id,
-        'p_refund_amount': refund_amount,
-        'p_refund_id': refund.get('id'),
-        'p_actor_id': actor_id,
-    }).execute()
+    try:
+        sb.rpc('apply_payment_refund', {
+            'p_provider_request_id': provider_request_id,
+            'p_refund_amount': refund_amount,
+            'p_refund_id': refund.get('id'),
+            'p_actor_id': actor_id,
+        }).execute()
+    except Exception:
+        logger.exception(
+            'Refund succeeded at HitPay (refund_id=%s) for %s but '
+            'apply_payment_refund failed — marking refund_unknown',
+            refund.get('id'), provider_request_id)
+        try:
+            _mark_refund_unknown(sb, provider_request_id, parent_id)
+        except Exception:
+            logger.exception('Could not mark refund_unknown for %s', provider_request_id)
+        return 502, {
+            'error': 'Refund succeeded at HitPay but failed to sync locally; flagged for reconciliation',
+            'refund_id': refund.get('id'),
+        }
 
     return 200, {
         'status': new_status,

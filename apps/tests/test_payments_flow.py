@@ -1994,3 +1994,46 @@ class TestRefundGuardsAndWebhookSync:
             'id': 'ref-4', 'payment_id': 'chg-1', 'status': 'succeeded', 'amount': 'bad',
         })
         sb3.rpc.assert_not_called()
+
+    def test_charge_updated_succeeded_does_not_trigger_refund(self):
+        """Fix #1: normal charge.updated success events must never refund."""
+        payments = _table([self._base_row()])
+        sb = _mock_sb(payments=payments)
+        services._handle_verified_event(sb, 'charge.updated', {
+            'id': 'chg-1',
+            'status': 'succeeded',
+            'amount': '50.00',
+        })
+        sb.rpc.assert_not_called()
+
+    def test_charge_updated_refunded_without_refunded_amount_skips(self):
+        """Fix #1: charge.updated must never fall back to total charge amount."""
+        row = self._base_row()
+        payments = _table([row])
+        payments.select.return_value.eq.return_value.is_.return_value \
+            .limit.return_value.execute.return_value = MagicMock(data=[row])
+        sb = _mock_sb(payments=payments)
+        services._handle_verified_event(sb, 'charge.updated', {
+            'id': 'chg-1',
+            'status': 'refunded',
+            'amount': '50.00',
+        })
+        sb.rpc.assert_not_called()
+
+    def test_refund_rpc_failure_after_hitpay_success_marks_unknown_and_returns_502(self):
+        """Fix #6: log refund_id, mark refund_unknown, return 502 if DB sync fails."""
+        payments = _table([self._base_row()])
+        payments.update.return_value.eq.return_value.in_.return_value \
+            .is_.return_value.execute.return_value = MagicMock(data=[{'id': 'pay-row-1'}])
+        sb = _mock_sb(payments=payments)
+        sb.rpc.return_value.execute.side_effect = RuntimeError('db down')
+        with patch('apps.payments.services.get_sb', return_value=sb), \
+             patch('apps.payments.services.create_refund', return_value={'id': 'ref-99'}):
+            status, body = services.refund_payment('pr-1', None)
+        assert status == 502
+        assert body['refund_id'] == 'ref-99'
+        assert 'reconciliation' in body['error']
+        assert any(
+            c.args[0] == {'refund_blocked_reason': 'refund_unknown'}
+            for c in payments.update.call_args_list
+        )
