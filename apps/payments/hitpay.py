@@ -5,6 +5,8 @@ Requests are form-encoded with the X-BUSINESS-API-KEY header. The
 `webhook` request parameter is deprecated by HitPay and is never sent.
 """
 
+from decimal import Decimal
+
 import httpx
 from django.conf import settings
 
@@ -108,12 +110,19 @@ def delete_payment_request(request_id: str) -> dict | None:
     return response.json() if response.content else None
 
 
-def create_refund(payment_id: str, amount: str) -> dict:
-    """POST /refunds — refund a charge by its charge id (NOT the PR id)."""
+def create_refund(payment_id: str, amount: str, idempotency_key: str | None = None) -> dict:
+    """POST /refund — refund a charge by its charge id (NOT the PR id).
+
+    HitPay v1 exposes singular `/refund` with a JSON body (`payment_id`,
+    numeric `amount`) and optional `Idempotency-Key` header.
+    """
+    headers = _headers()
+    if idempotency_key:
+        headers['Idempotency-Key'] = idempotency_key
     response = httpx.post(
-        f'{settings.HITPAY_API_URL}/refunds',
-        data={'payment_id': payment_id, 'amount': amount},
-        headers=_headers(),
+        f'{settings.HITPAY_API_URL}/refund',
+        json={'payment_id': payment_id, 'amount': float(Decimal(str(amount)))},
+        headers=headers,
         timeout=20,
     )
     _raise(response)

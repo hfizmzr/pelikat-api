@@ -76,6 +76,8 @@ def refund_view(request):
     if not provider_request_id:
         return Response({'error': 'provider_request_id is required'}, status=400)
     status, body = services.refund_payment(
-        provider_request_id, request.data.get('amount')
+        provider_request_id,
+        request.data.get('amount'),
+        actor_id=request.data.get('actor_id'),
     )
     return Response(body, status=status)

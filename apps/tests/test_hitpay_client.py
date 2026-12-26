@@ -195,12 +195,25 @@ class TestCreateRefund:
     def test_create_refund_posts_payment_id_and_amount(self):
         expected = {'id': 'ref-1', 'status': 'succeeded'}
         with patch('apps.payments.hitpay.httpx.post', return_value=_response(201, json_body=expected)) as mock_post:
-            result = hitpay.create_refund('pay-999', '25.50')
+            result = hitpay.create_refund('pay-999', '25.50', idempotency_key='refund:pr-1')
 
         assert result == expected
         mock_post.assert_called_once_with(
-            f'{API_URL}/refunds',
-            data={'payment_id': 'pay-999', 'amount': '25.50'},
+            f'{API_URL}/refund',
+            json={'payment_id': 'pay-999', 'amount': 25.5},
+            headers={'X-BUSINESS-API-KEY': API_KEY, 'Idempotency-Key': 'refund:pr-1'},
+            timeout=20,
+        )
+
+    def test_create_refund_without_idempotency_key(self):
+        expected = {'id': 'ref-2', 'status': 'succeeded'}
+        with patch('apps.payments.hitpay.httpx.post', return_value=_response(201, json_body=expected)) as mock_post:
+            result = hitpay.create_refund('pay-999', '10.00')
+
+        assert result == expected
+        mock_post.assert_called_once_with(
+            f'{API_URL}/refund',
+            json={'payment_id': 'pay-999', 'amount': 10.0},
             headers={'X-BUSINESS-API-KEY': API_KEY},
             timeout=20,
         )

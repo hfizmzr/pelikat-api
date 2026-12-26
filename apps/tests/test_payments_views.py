@@ -73,4 +73,14 @@ class TestPaymentViewsValidation:
             )
         assert ok.status_code == 200
         assert ok.json() == {'status': 'refunded'}
-        mock_refund.assert_called_once_with('hp-123', '25.00')
+        mock_refund.assert_called_once_with('hp-123', '25.00', actor_id=None)
+
+        with patch('apps.payments.views.services.refund_payment', return_value=(200, {'status': 'refunded'})) as mock_refund:
+            with_actor = api_client.post(
+                '/payments/refund',
+                data={'provider_request_id': 'hp-123', 'actor_id': 'user-1'},
+                content_type='application/json',
+                **internal_api_key,
+            )
+        assert with_actor.status_code == 200
+        mock_refund.assert_called_once_with('hp-123', None, actor_id='user-1')

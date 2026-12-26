@@ -1171,18 +1171,23 @@ class TestRefund:
 
     def test_refund_success_for_refundable_rail(self, api_client):
         payments = self._completed_payment('fpx')
-        with patch('apps.payments.services.get_sb',
-                   return_value=_mock_sb(payments=payments)), \
+        sb = _mock_sb(payments=payments)
+        with patch('apps.payments.services.get_sb', return_value=sb), \
              patch('apps.payments.services.create_refund',
                    return_value={'id': 'r-1', 'status': 'succeeded'}) as mock_refund:
             response = api_client.post(
                 '/payments/refund',
-                data={'provider_request_id': 'pr-9'},
+                data={'provider_request_id': 'pr-9', 'actor_id': 'admin-1'},
                 content_type='application/json', **_auth(),
             )
         assert response.status_code == 200
-        mock_refund.assert_called_once_with('pay-1', '10.00')
-        assert payments.update.call_args.args[0]['status'] == 'refunded'
+        mock_refund.assert_called_once_with('pay-1', '10.00', idempotency_key='refund:pr-9')
+        sb.rpc.assert_called_once_with('apply_payment_refund', {
+            'p_provider_request_id': 'pr-9',
+            'p_refund_amount': '10.00',
+            'p_refund_id': 'r-1',
+            'p_actor_id': 'admin-1',
+        })
 
     def test_refund_unknown_payment_404(self, api_client):
         with patch('apps.payments.services.get_sb',
@@ -1615,30 +1620,34 @@ class TestRefundRemainingAndUnknown:
                     data=[{'id': 1}])
         return t
 
-    def test_refund_partial_updates_cumulative_refunded_amount(self):
+    def test_refund_partial_rejected_422_full_only(self):
         payments = self._payments(self._row(refunded_amount='4.00'))
-        with patch('apps.payments.services.get_sb',
-                   return_value=_mock_sb(payments=payments)), \
-             patch('apps.payments.services.create_refund',
-                   return_value={'id': 'r-1', 'status': 'succeeded'}) as mock_refund:
-            status, _ = services.refund_payment('pr-9', '3.00')
-        assert status == 200
-        mock_refund.assert_called_once_with('pay-1', '3.00')
-        update = payments.update.call_args.args[0]
-        assert update['status'] == 'partially_refunded'
-        assert update['refunded_amount'] == '7.00'
-        assert update['refund_blocked_reason'] is None
+        sb = _mock_sb(payments=payments)
+        with patch('apps.payments.services.get_sb', return_value=sb), \
+             patch('apps.payments.services.create_refund') as mock_refund:
+            status, body = services.refund_payment('pr-9', '3.00')
+        assert status == 422
+        assert 'full refund' in body['error'].lower()
+        mock_refund.assert_not_called()
+        updates = [c.args[0] for c in payments.update.call_args_list]
+        assert updates[-1] == {'refund_blocked_reason': None}
 
     def test_refund_default_amount_is_remaining(self):
         payments = self._payments(self._row(refunded_amount='4.00'))
-        with patch('apps.payments.services.get_sb',
-                   return_value=_mock_sb(payments=payments)), \
+        sb = _mock_sb(payments=payments)
+        with patch('apps.payments.services.get_sb', return_value=sb), \
              patch('apps.payments.services.create_refund',
-                   return_value={'id': 'r-1', 'status': 'succeeded'}):
-            status, _ = services.refund_payment('pr-9', None)
+                   return_value={'id': 'r-1', 'status': 'succeeded'}) as mock_refund:
+            status, body = services.refund_payment('pr-9', None)
         assert status == 200
-        assert payments.update.call_args.args[0]['status'] == 'refunded'
-        assert payments.update.call_args.args[0]['refunded_amount'] == '10.00'
+        assert body == {'status': 'refunded', 'refund_id': 'r-1', 'refunded_amount': '10.00'}
+        mock_refund.assert_called_once_with('pay-1', '6.00', idempotency_key='refund:pr-9')
+        sb.rpc.assert_called_once_with('apply_payment_refund', {
+            'p_provider_request_id': 'pr-9',
+            'p_refund_amount': '6.00',
+            'p_refund_id': 'r-1',
+            'p_actor_id': None,
+        })
 
     def test_refund_over_remaining_422(self):
         """Post-claim validation: the fresh refunded_amount is authoritative.
@@ -1683,16 +1692,13 @@ class TestRefundRemainingAndUnknown:
         assert 'remaining' in second[1]['error']
         assert mock_refund.call_count == 1
         # HitPay was only ever invoked with the first claim's validated amount
-        mock_refund.assert_called_once_with('pay-1', '10.00')
-        # the first refund's cumulative write and the second's claim release
-        updates = [c.args[0] for c in payments.update.call_args_list]
-        assert [u.get('refunded_amount') for u in updates
-                if 'refunded_amount' in u] == ['10.00']
+        mock_refund.assert_called_once_with('pay-1', '10.00', idempotency_key='refund:pr-9')
         # Every state transition was a guarded update, not a bare overwrite:
         # claim(winner) + claim(loser) + release must all have filtered on
         # the same payments row (claim + release ≥ 2 guarded chains).
         assert len(payments.update.return_value.eq.call_args_list) >= 2
         # The release itself is exactly the marker clear — no co-writes.
+        updates = [c.args[0] for c in payments.update.call_args_list]
         assert updates[-1] == {'refund_blocked_reason': None}
 
     def test_refund_claim_released_on_post_claim_validation_failure(self):
@@ -1848,3 +1854,186 @@ class TestLateWebhookOnExpiredRow:
         sb = _mock_sb(payments=payments, audit_log=audit_log)
         self._post(sb)
         assert audit_log.insert.call_args_list == []
+
+
+@pytest.mark.reliability
+class TestRefundGuardsAndWebhookSync:
+    """New 110 guards: settlement status, merch_checkout children,
+    parent claim lock on split child refunds, and refund webhook sync."""
+
+    def _base_row(self, **overrides):
+        row = {
+            'id': 'pay-row-1',
+            'order_type': 'registration',
+            'provider_request_id': 'pr-1',
+            'provider_payment_id': 'chg-1',
+            'payment_rail': 'fpx',
+            'status': 'completed',
+            'settlement_status': 'unsettled',
+            'amount': '50.00',
+            'refunded_amount': '0',
+            'refund_blocked_reason': None,
+            'parent_payment_id': None,
+        }
+        row.update(overrides)
+        return row
+
+    def test_refund_blocks_queued_and_disbursed_409(self):
+        for settlement in ('queued', 'disbursed'):
+            payments = _table([self._base_row(settlement_status=settlement)])
+            with patch('apps.payments.services.get_sb',
+                       return_value=_mock_sb(payments=payments)), \
+                 patch('apps.payments.services.create_refund') as mock_refund:
+                status, body = services.refund_payment('pr-1', None)
+            assert status == 409
+            assert 'payout batch' in body['error']
+            mock_refund.assert_not_called()
+
+    def test_refund_merch_checkout_blocks_settled_or_refunded_child_409(self):
+        for child in (
+            {'id': 'c1', 'status': 'completed', 'settlement_status': 'queued'},
+            {'id': 'c1', 'status': 'refunded', 'settlement_status': 'unsettled'},
+        ):
+            payments = _table([self._base_row(order_type='merch_checkout')])
+            payments.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[child])
+            with patch('apps.payments.services.get_sb',
+                       return_value=_mock_sb(payments=payments)), \
+                 patch('apps.payments.services.create_refund') as mock_refund:
+                status, _ = services.refund_payment('pr-1', None)
+            assert status == 409
+            mock_refund.assert_not_called()
+
+    def test_refund_split_child_locks_parent_and_releases_on_contention(self):
+        payments = _table([self._base_row(order_type='merch', parent_payment_id='parent-1')])
+        # Child claim succeeds.
+        payments.update.return_value.eq.return_value.in_.return_value \
+            .is_.return_value.execute.return_value = MagicMock(data=[{'id': 'pay-row-1'}])
+        # Parent claim fails (another child refund holds it).
+        payments.update.return_value.eq.return_value.is_.return_value \
+            .execute.return_value = MagicMock(data=[])
+        with patch('apps.payments.services.get_sb',
+                   return_value=_mock_sb(payments=payments)), \
+             patch('apps.payments.services.create_refund') as mock_refund:
+            status, body = services.refund_payment('pr-1', None)
+        assert status == 409
+        assert body['refund_blocked_reason'] == 'refund_in_progress'
+        mock_refund.assert_not_called()
+
+    def test_refund_split_child_success_and_unknown_outcome_touch_parent(self):
+        payments = _table([self._base_row(order_type='merch', parent_payment_id='parent-1')])
+        payments.update.return_value.eq.return_value.in_.return_value \
+            .is_.return_value.execute.return_value = MagicMock(data=[{'id': 'pay-row-1'}])
+        payments.update.return_value.eq.return_value.is_.return_value \
+            .execute.return_value = MagicMock(data=[{'id': 'parent-1'}])
+        sb = _mock_sb(payments=payments)
+        with patch('apps.payments.services.get_sb', return_value=sb), \
+             patch('apps.payments.services.create_refund', side_effect=Exception('timeout')):
+            status, _ = services.refund_payment('pr-1', None)
+        assert status == 502
+        unknown_updates = [
+            c.args[0] for c in payments.update.call_args_list
+            if c.args[0] == {'refund_blocked_reason': 'refund_unknown'}
+        ]
+        assert len(unknown_updates) == 2
+
+    def test_refund_webhook_calls_apply_payment_refund_idempotently(self):
+        row = self._base_row(refunded_amount='0')
+        payments = _table([row])
+        payments.select.return_value.eq.return_value.is_.return_value \
+            .limit.return_value.execute.return_value = MagicMock(data=[row])
+        sb = _mock_sb(payments=payments)
+        services._handle_verified_event(sb, 'charge.updated', {
+            'id': 'chg-1',
+            'status': 'refunded',
+            'amount_refunded': '50.00',
+        })
+        sb.rpc.assert_called_once_with('apply_payment_refund', {
+            'p_provider_request_id': 'pr-1',
+            'p_refund_amount': '50.00',
+            'p_refund_id': None,
+            'p_actor_id': None,
+        })
+
+    def test_refund_webhook_skips_when_already_synced_or_missing(self):
+        row = self._base_row(refunded_amount='50.00')
+        payments = _table([row])
+        payments.select.return_value.eq.return_value.is_.return_value \
+            .limit.return_value.execute.return_value = MagicMock(data=[row])
+        sb = _mock_sb(payments=payments)
+        services._handle_verified_event(sb, 'refund.created', {
+            'id': 'ref-1',
+            'payment_id': 'chg-1',
+            'status': 'succeeded',
+            'amount_refunded': '50.00',
+        })
+        sb.rpc.assert_not_called()
+
+        # Fallback by payment_request_id when no row matches
+        empty_payments = _table([])
+        empty_payments.select.return_value.eq.return_value.is_.return_value \
+            .limit.return_value.execute.return_value = MagicMock(data=[])
+        sb2 = _mock_sb(payments=empty_payments)
+        services._handle_verified_event(sb2, 'payment_request.refunded', {
+            'id': 'ref-2',
+            'payment_id': 'chg-missing',
+            'payment_request_id': 'pr-missing',
+            'status': 'refunded',
+            'amount': '10.00',
+        })
+        sb2.rpc.assert_not_called()
+
+        # Invalid / missing amount
+        bad_payments = _table([self._base_row()])
+        bad_payments.select.return_value.eq.return_value.is_.return_value \
+            .limit.return_value.execute.return_value = MagicMock(data=[self._base_row()])
+        sb3 = _mock_sb(payments=bad_payments)
+        services._handle_verified_event(sb3, 'refund.created', {
+            'id': 'ref-3', 'payment_id': 'chg-1', 'status': 'succeeded',
+        })
+        services._handle_verified_event(sb3, 'refund.created', {
+            'id': 'ref-4', 'payment_id': 'chg-1', 'status': 'succeeded', 'amount': 'bad',
+        })
+        sb3.rpc.assert_not_called()
+
+    def test_charge_updated_succeeded_does_not_trigger_refund(self):
+        """Fix #1: normal charge.updated success events must never refund."""
+        payments = _table([self._base_row()])
+        sb = _mock_sb(payments=payments)
+        services._handle_verified_event(sb, 'charge.updated', {
+            'id': 'chg-1',
+            'status': 'succeeded',
+            'amount': '50.00',
+        })
+        sb.rpc.assert_not_called()
+
+    def test_charge_updated_refunded_without_refunded_amount_skips(self):
+        """Fix #1: charge.updated must never fall back to total charge amount."""
+        row = self._base_row()
+        payments = _table([row])
+        payments.select.return_value.eq.return_value.is_.return_value \
+            .limit.return_value.execute.return_value = MagicMock(data=[row])
+        sb = _mock_sb(payments=payments)
+        services._handle_verified_event(sb, 'charge.updated', {
+            'id': 'chg-1',
+            'status': 'refunded',
+            'amount': '50.00',
+        })
+        sb.rpc.assert_not_called()
+
+    def test_refund_rpc_failure_after_hitpay_success_marks_unknown_and_returns_502(self):
+        """Fix #6: log refund_id, mark refund_unknown, return 502 if DB sync fails."""
+        payments = _table([self._base_row()])
+        payments.update.return_value.eq.return_value.in_.return_value \
+            .is_.return_value.execute.return_value = MagicMock(data=[{'id': 'pay-row-1'}])
+        sb = _mock_sb(payments=payments)
+        sb.rpc.return_value.execute.side_effect = RuntimeError('db down')
+        with patch('apps.payments.services.get_sb', return_value=sb), \
+             patch('apps.payments.services.create_refund', return_value={'id': 'ref-99'}):
+            status, body = services.refund_payment('pr-1', None)
+        assert status == 502
+        assert body['refund_id'] == 'ref-99'
+        assert 'reconciliation' in body['error']
+        assert any(
+            c.args[0] == {'refund_blocked_reason': 'refund_unknown'}
+            for c in payments.update.call_args_list
+        )
