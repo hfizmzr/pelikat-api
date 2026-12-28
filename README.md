@@ -127,7 +127,11 @@ All `/ai/*` and `/payments/*` endpoints require the `X-Internal-Key` header matc
 
 ### Payment reconcile cron
 
-`apps/payments/management/commands/reconcile_payments.py` polls HitPay for pending payments older than 15 minutes. Schedule it (cron) as:
+`apps/payments/management/commands/reconcile_payments.py` polls HitPay for pending payments older than 15 minutes.
+
+Both `docker-compose.staging.yml` and `docker-compose.prod.yml` already run this automatically via the `payment-reconciler` service (every 5 minutes). Do **not** enable a separate host cron job against the same database while `payment-reconciler` is running, as two overlapping schedulers can compete on stale-claim recovery.
+
+For deployments that do not use the Compose `payment-reconciler` service, schedule it manually as:
 
 ```
 */15 * * * * cd /app && python manage.py reconcile_payments

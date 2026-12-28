@@ -514,3 +514,22 @@ class TestWebhookSlashlessRouteAndLogging:
         assert second.status_code == 200
         assert 'HitPay webhook processed: event_type=payment_request.completed object_id=pr-123' in caplog.text
         assert 'HitPay webhook duplicate ignored: event_type=payment_request.completed object_id=pr-123' in caplog.text
+
+    def test_sanitizes_untrusted_event_type_in_rejection_logs(self, api_client, caplog):
+        body = _pr_body()
+        crafted = 'payment_request.completed\nFORGED'
+        with caplog.at_level('WARNING', logger='apps.payments.services'):
+            res_invalid = api_client.post(
+                WEBHOOK_PATH, data=body, content_type='application/json',
+                HTTP_HITPAY_SIGNATURE='deadbeef' * 8,
+                HTTP_HITPAY_EVENT_TYPE=crafted,
+            )
+            res_long = api_client.post(
+                WEBHOOK_PATH, data=body, content_type='application/json',
+                HTTP_HITPAY_EVENT_TYPE='a' * 65,
+            )
+        assert res_invalid.status_code == 403
+        assert res_long.status_code == 403
+        assert 'FORGED' not in caplog.text
+        assert 'a' * 65 not in caplog.text
+        assert 'event_type=<invalid>' in caplog.text
