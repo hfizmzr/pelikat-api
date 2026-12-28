@@ -279,6 +279,19 @@ def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[in
     webhook_events.payload_hash unique constraint.
     """
     if not verify_signature(raw_body, signature):
+        if not settings.HITPAY_WEBHOOK_SALT:
+            logger.warning('HitPay webhook rejected: HITPAY_WEBHOOK_SALT is not configured')
+        elif not signature:
+            logger.warning(
+                'HitPay webhook rejected: missing Hitpay-Signature header (event_type=%s)',
+                event_type,
+            )
+        else:
+            logger.warning(
+                'HitPay webhook rejected: invalid Hitpay-Signature (event_type=%s, body_len=%d)',
+                event_type,
+                len(raw_body),
+            )
         return 403, {'error': 'Invalid signature'}
 
     try:
@@ -299,6 +312,11 @@ def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[in
         }).execute()
     except Exception as exc:
         if _is_duplicate(exc):
+            logger.info(
+                'HitPay webhook duplicate ignored: event_type=%s object_id=%s',
+                event_type,
+                data.get('id'),
+            )
             return 200, {'status': 'duplicate'}
         raise
 
@@ -333,6 +351,11 @@ def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[in
                              '(object_id=%s)', data.get('id'))
         return 200, {'status': 'handler_error'}
 
+    logger.info(
+        'HitPay webhook processed: event_type=%s object_id=%s',
+        normalized_event,
+        data.get('id'),
+    )
     return 200, {'status': 'ok'}
 
 

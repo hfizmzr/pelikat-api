@@ -56,6 +56,26 @@ services:
     networks:
       - pelikat-shared
 
+  # Payment reconciler: polls HitPay for pending payments older than 15 minutes
+  # every 5 minutes as a safety net when a webhook is missed or delayed.
+  payment-reconciler:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    command: sh -c "while true; do python manage.py reconcile_payments; sleep 300; done"
+    environment:
+      - PYTHONUNBUFFERED=1
+    env_file:
+      - .env
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - pelikat-shared
+
 networks:
   pelikat-shared:
     external: true
