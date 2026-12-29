@@ -423,3 +423,113 @@ class TestWebhookHandlerFailureRelease:
             )
         assert response.status_code == 200
         mock_sb.rpc.assert_not_called()
+
+
+@pytest.mark.security
+class TestWebhookSlashlessRouteAndLogging:
+    """Slashless /payments/webhook/hitpay must work without APPEND_SLASH POST
+    redirects, and rejections/acceptances must log safely without secrets."""
+
+    def test_slashless_webhook_valid_signature_confirms_payment(self, api_client):
+        mock_sb = MagicMock()
+        body = _pr_body()
+        with patch('apps.payments.services.get_sb', return_value=mock_sb):
+            response = api_client.post(
+                '/payments/webhook/hitpay', data=body,
+                content_type='application/json',
+                **_headers(body),
+            )
+        assert response.status_code == 200
+        mock_sb.rpc.assert_called_once_with(
+            'confirm_payment',
+            {
+                'p_provider_request_id': 'pr-123',
+                'p_provider_payment_id': 'pay-1',
+                'p_rail': 'grabpay_direct',
+            },
+        )
+
+    def test_slashless_webhook_invalid_signature_rejected(self, api_client):
+        body = _pr_body()
+        response = api_client.post(
+            '/payments/webhook/hitpay', data=body,
+            content_type='application/json',
+            HTTP_HITPAY_SIGNATURE='00' * 32,
+        )
+        assert response.status_code == 403
+
+    def test_logs_missing_webhook_salt_without_leaking_body(self, api_client, settings, caplog):
+        settings.HITPAY_WEBHOOK_SALT = ''
+        body = _pr_body()
+        with caplog.at_level('WARNING', logger='apps.payments.services'):
+            response = api_client.post(
+                WEBHOOK_PATH, data=body, content_type='application/json',
+                **_headers(body),
+            )
+        assert response.status_code == 403
+        assert 'HITPAY_WEBHOOK_SALT is not configured' in caplog.text
+        assert 'reg-123' not in caplog.text
+
+    def test_logs_missing_signature_header(self, api_client, caplog):
+        body = _pr_body()
+        with caplog.at_level('WARNING', logger='apps.payments.services'):
+            response = api_client.post(
+                WEBHOOK_PATH, data=body, content_type='application/json',
+                HTTP_HITPAY_EVENT_TYPE='payment_request.completed',
+            )
+        assert response.status_code == 403
+        assert 'missing Hitpay-Signature header' in caplog.text
+        assert WEBHOOK_SALT not in caplog.text
+
+    def test_logs_invalid_signature_without_leaking_secret(self, api_client, caplog):
+        body = _pr_body()
+        with caplog.at_level('WARNING', logger='apps.payments.services'):
+            response = api_client.post(
+                WEBHOOK_PATH, data=body, content_type='application/json',
+                HTTP_HITPAY_SIGNATURE='deadbeef' * 8,
+                HTTP_HITPAY_EVENT_TYPE='payment_request.completed',
+            )
+        assert response.status_code == 403
+        assert 'invalid Hitpay-Signature' in caplog.text
+        assert WEBHOOK_SALT not in caplog.text
+        assert 'reg-123' not in caplog.text
+
+    def test_logs_processed_and_duplicate_webhooks_at_info(self, api_client, caplog):
+        mock_sb = MagicMock()
+        body = _pr_body()
+        headers = _headers(body)
+        with patch('apps.payments.services.get_sb', return_value=mock_sb), \
+             caplog.at_level('INFO', logger='apps.payments.services'):
+            first = api_client.post(
+                WEBHOOK_PATH, data=body, content_type='application/json', **headers
+            )
+            mock_sb.table.return_value.insert.return_value.execute.side_effect = (
+                Exception('duplicate key value violates unique constraint '
+                          '"webhook_events_payload_hash_key"')
+            )
+            second = api_client.post(
+                WEBHOOK_PATH, data=body, content_type='application/json', **headers
+            )
+        assert first.status_code == 200
+        assert second.status_code == 200
+        assert 'HitPay webhook processed: event_type=payment_request.completed object_id=pr-123' in caplog.text
+        assert 'HitPay webhook duplicate ignored: event_type=payment_request.completed object_id=pr-123' in caplog.text
+
+    def test_sanitizes_untrusted_event_type_in_rejection_logs(self, api_client, caplog):
+        body = _pr_body()
+        crafted = 'payment_request.completed\nFORGED'
+        with caplog.at_level('WARNING', logger='apps.payments.services'):
+            res_invalid = api_client.post(
+                WEBHOOK_PATH, data=body, content_type='application/json',
+                HTTP_HITPAY_SIGNATURE='deadbeef' * 8,
+                HTTP_HITPAY_EVENT_TYPE=crafted,
+            )
+            res_long = api_client.post(
+                WEBHOOK_PATH, data=body, content_type='application/json',
+                HTTP_HITPAY_EVENT_TYPE='a' * 65,
+            )
+        assert res_invalid.status_code == 403
+        assert res_long.status_code == 403
+        assert 'FORGED' not in caplog.text
+        assert 'a' * 65 not in caplog.text
+        assert 'event_type=<invalid>' in caplog.text

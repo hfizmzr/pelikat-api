@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -272,6 +273,18 @@ def _sync_refund_webhook(sb, event_type: str, data: dict) -> None:
     }).execute()
 
 
+_SAFE_EVENT_TYPE_RE = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+
+
+def _safe_log_event_type(value: str) -> str:
+    cleaned = (value or '').strip()
+    if not cleaned:
+        return '<empty>'
+    if _SAFE_EVENT_TYPE_RE.fullmatch(cleaned):
+        return cleaned
+    return '<invalid>'
+
+
 def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[int, dict]:
     """Process a HitPay webhook. Returns (http_status, body).
 
@@ -279,6 +292,19 @@ def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[in
     webhook_events.payload_hash unique constraint.
     """
     if not verify_signature(raw_body, signature):
+        if not settings.HITPAY_WEBHOOK_SALT:
+            logger.warning('HitPay webhook rejected: HITPAY_WEBHOOK_SALT is not configured')
+        elif not signature:
+            logger.warning(
+                'HitPay webhook rejected: missing Hitpay-Signature header (event_type=%s)',
+                _safe_log_event_type(event_type),
+            )
+        else:
+            logger.warning(
+                'HitPay webhook rejected: invalid Hitpay-Signature (event_type=%s, body_len=%d)',
+                _safe_log_event_type(event_type),
+                len(raw_body),
+            )
         return 403, {'error': 'Invalid signature'}
 
     try:
@@ -299,6 +325,11 @@ def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[in
         }).execute()
     except Exception as exc:
         if _is_duplicate(exc):
+            logger.info(
+                'HitPay webhook duplicate ignored: event_type=%s object_id=%s',
+                event_type,
+                data.get('id'),
+            )
             return 200, {'status': 'duplicate'}
         raise
 
@@ -333,6 +364,11 @@ def handle_webhook(raw_body: bytes, signature: str, event_type: str) -> tuple[in
                              '(object_id=%s)', data.get('id'))
         return 200, {'status': 'handler_error'}
 
+    logger.info(
+        'HitPay webhook processed: event_type=%s object_id=%s',
+        normalized_event,
+        data.get('id'),
+    )
     return 200, {'status': 'ok'}
 
 
