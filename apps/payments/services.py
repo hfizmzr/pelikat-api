@@ -1676,9 +1676,8 @@ def reconcile_stale_payments() -> dict:
                           .eq('id', payment['photo_purchase_id']).limit(1).execute())
                     pp_rows = pp.data if isinstance(pp.data, list) else []
                     parent_cancelled = bool(pp_rows and pp_rows[0].get('status') == 'cancelled')
-                if parent_cancelled:
-                    if _cancel_hitpay_pr_rows(sb, [payment]) > 0:
-                        summary['recorded'] += 1
+                if parent_cancelled and _cancel_hitpay_pr_rows(sb, [payment]) > 0:
+                    summary['recorded'] += 1
 
             sb.table('audit_log').insert({
                 'action': 'payment_reconciled',
