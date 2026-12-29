@@ -92,28 +92,27 @@ def _audit_amount_mismatch(sb, data: dict, succeeded: dict | None) -> None:
 
 
 def _revive_expired_payment(sb, pr_id: str | None) -> bool:
-    """F2: a row set to 'expired' locally (amount-mismatch release: the
-    stale checkout was superseded by a fresh one at the new price) can
-    still be paid through its old checkout URL until the remote PR is
-    cancelled. The customer DID pay a price they saw, so a late completed
-    webhook must finalize, not silently drop. confirm_payment no-ops on
-    non-pending rows, so re-arm the expired row to 'pending' (guarded to
-    still-expired) and let confirm_payment complete it and write the
-    audit. Returns True when a revive actually happened."""
+    """F2/Gap4: a row set to 'expired' locally (amount-mismatch release) or
+    'failed' (transient failed attempt before retrying on the same HitPay PR)
+    can still be paid through its checkout URL. confirm_payment no-ops on
+    non-pending rows, so re-arm expired/failed rows to 'pending' (guarded to
+    still expired/failed) and let confirm_payment complete it. Returns True
+    when a revive actually happened."""
     if not pr_id:
         return False
     existing = (sb.table('payments').select('id, status')
                 .eq('provider_request_id', pr_id).limit(1).execute())
     rows = existing.data if isinstance(existing.data, list) else []
-    if not rows or rows[0].get('status') != 'expired':
+    if not rows or rows[0].get('status') not in ('expired', 'failed'):
         return False
+    prev_status = rows[0].get('status')
     (sb.table('payments').update({'status': 'pending'})
      .eq('provider_request_id', pr_id)
-     .eq('status', 'expired').execute())
+     .in_('status', ('expired', 'failed')).execute())
     logger.warning(
-        'late completed webhook for locally-expired payment (PR %s) — '
-        'customer paid the price they saw; re-armed row for '
-        'confirm_payment', pr_id)
+        'late completed webhook for locally-%s payment (PR %s) — '
+        'customer paid; re-armed row for confirm_payment',
+        prev_status, pr_id)
     return True
 
 
@@ -214,7 +213,8 @@ def _handle_verified_event(sb, event_type: str, data: dict) -> None:
         sb.table('payments').update({
             'status': 'failed',
             'last_webhook_payload': data,
-        }).eq('provider_request_id', data.get('id')).execute()
+        }).eq('provider_request_id', data.get('id')) \
+          .eq('status', 'pending').execute()
         logger.warning('HitPay payment request %s failed (%s)', data.get('id'), reason)
     elif (
         (event_type == 'charge.updated'
@@ -782,20 +782,28 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
     if len(currency) != 3 or not currency.isalpha():
         return 422, {'error': 'Invalid currency'}
 
-    # Atomic double-charge guard (062): claim the payment slot before any
+    # Atomic double-charge guard (062/115): claim the payment slot before any
     # HitPay call. is_reservation=false → an existing pending row for this
     # order already exists; reuse it (no second HitPay PR — double charge).
-    claim_result = sb.rpc('claim_payment_slot', {
-        'p_order_type': order_type,
-        'p_registration_id': registration_id,
-        'p_merch_order_id': merch_order_id,
-        'p_organizer_id': organizer_id,
-        'p_runner_id': runner_id,
-        'p_amount': f'{amount:.2f}',
-        'p_currency': currency,
-        'p_merch_checkout_id': merch_checkout_id,
-        'p_photo_purchase_id': photo_purchase_id,
-    }).execute()
+    try:
+        claim_result = sb.rpc('claim_payment_slot', {
+            'p_order_type': order_type,
+            'p_registration_id': registration_id,
+            'p_merch_order_id': merch_order_id,
+            'p_organizer_id': organizer_id,
+            'p_runner_id': runner_id,
+            'p_amount': f'{amount:.2f}',
+            'p_currency': currency,
+            'p_merch_checkout_id': merch_checkout_id,
+            'p_photo_purchase_id': photo_purchase_id,
+        }).execute()
+    except Exception as exc:
+        if 'already paid' in str(exc).lower():
+            return 409, {
+                'error': 'Registration is already paid',
+                'already_paid': True,
+            }
+        raise
     claim_rows = claim_result.data if isinstance(claim_result.data, list) else []
     claim_row = claim_rows[0] if claim_rows else None
     if claim_row and claim_row.get('in_progress'):
@@ -935,9 +943,23 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
         payload[SENTINEL_METADATA_KEY] = f'{order_type}:{_scope_target}'
     if data.get('phone'):
         payload['phone'] = data['phone']
+    # Set 15-minute HitPay expiry on short-lived merch/photo checkouts so
+    # abandoned links close automatically (verified 201 on HitPay v1 sandbox).
+    if order_type in ('merch_checkout', 'photo_unlock'):
+        payload['expires_after'] = '15 mins'
     # generate_qr only when a single QR-capable method is requested.
     if len(payment_methods) == 1 and payment_methods[0] in QR_CAPABLE_RAILS:
         payload['generate_qr'] = 'true'
+
+    # Best-effort: void any older pending HitPay PRs superseded by this runner's
+    # fresh merch_checkout / photo_unlock so old links cannot also be paid.
+    if order_type in ('merch_checkout', 'photo_unlock') and runner_id:
+        _cancel_superseded_runner_prs(
+            sb,
+            order_type=order_type,
+            runner_id=runner_id,
+            current_target_id=merch_checkout_id or photo_purchase_id,
+        )
 
     # Reservation row: provider_request_id is the `pending:<uuid>` sentinel.
     # Call HitPay, then swap the sentinel for the real PR id. On failure the
@@ -974,6 +996,87 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
         direct_link.get('direct_link_url'),
         pr.get('status', 'pending'),
     )
+
+
+def _cancel_hitpay_pr_rows(sb, rows: list[dict]) -> int:
+    """Best-effort delete remote HitPay PRs for pending payment rows and mark
+    each row 'canceled' locally (guarded to still-pending)."""
+    cancelled = 0
+    for row in rows:
+        pr_id = row.get('provider_request_id')
+        if not pr_id or str(pr_id).startswith('pending:'):
+            continue
+        try:
+            delete_payment_request(str(pr_id))
+        except Exception:
+            logger.warning(
+                'could not delete HitPay PR %s during cancel/supersede '
+                '(non-fatal; webhook owns late completion)',
+                pr_id, exc_info=True)
+        try:
+            (sb.table('payments')
+             .update({'status': 'canceled'})
+             .eq('provider_request_id', str(pr_id))
+             .eq('status', 'pending')
+             .execute())
+            cancelled += 1
+        except Exception:
+            logger.warning('could not mark payment %s canceled', pr_id,
+                           exc_info=True)
+    return cancelled
+
+
+def cancel_pending_payments(order_type: str, target_id: str) -> tuple[int, dict]:
+    """Cancel pending HitPay payment requests linked to a cancelled merch
+    checkout, legacy merch order, or photo purchase."""
+    if order_type not in ('merch_checkout', 'merch', 'photo_unlock'):
+        return 422, {'error': 'Unsupported order_type for cancel'}
+    if not target_id:
+        return 422, {'error': 'target_id is required'}
+
+    sb = get_sb()
+    query = (sb.table('payments')
+             .select('provider_request_id,order_type,status')
+             .eq('status', 'pending'))
+    if order_type == 'merch_checkout':
+        query = query.or_(
+            f'merch_checkout_id.eq.{target_id},merch_order_id.eq.{target_id}'
+        )
+    elif order_type == 'merch':
+        query = query.eq('merch_order_id', target_id)
+    else:
+        query = query.eq('photo_purchase_id', target_id)
+
+    res = query.execute()
+    rows = res.data if isinstance(res.data, list) else []
+    cancelled = _cancel_hitpay_pr_rows(sb, rows)
+    return 200, {'cancelled': cancelled}
+
+
+def _cancel_superseded_runner_prs(sb, order_type: str, runner_id: str,
+                                  current_target_id: str | None) -> int:
+    """Best-effort void older pending HitPay PRs for the same runner when a
+    new merch_checkout or photo_unlock replaces them."""
+    if not runner_id or not current_target_id:
+        return 0
+    col = 'merch_checkout_id' if order_type == 'merch_checkout' else 'photo_purchase_id'
+    try:
+        res = (sb.table('payments')
+               .select(f'provider_request_id,order_type,status,{col}')
+               .eq('order_type', order_type)
+               .eq('runner_id', runner_id)
+               .eq('status', 'pending')
+               .execute())
+        rows = [
+            r for r in (res.data if isinstance(res.data, list) else [])
+            if str(r.get(col) or '') != str(current_target_id)
+        ]
+        return _cancel_hitpay_pr_rows(sb, rows)
+    except Exception:
+        logger.warning(
+            'superseded PR cleanup failed for runner=%s order_type=%s',
+            runner_id, order_type, exc_info=True)
+        return 0
 
 
 # ── STATUS ───────────────────────────────────────────────────
@@ -1448,6 +1551,24 @@ def reconcile_stale_payments() -> dict:
                 sb.table('payments').update({'status': status}) \
                     .eq('provider_request_id', provider_request_id).execute()
                 summary['recorded'] += 1
+            elif status == 'pending':
+                # If the linked merch checkout or photo purchase was already
+                # cancelled in Postgres while the HitPay link stayed open,
+                # void the remote PR and mark the payment canceled.
+                parent_cancelled = False
+                if payment.get('order_type') == 'merch_checkout' and payment.get('merch_checkout_id'):
+                    chk = (sb.table('merch_checkouts').select('status')
+                           .eq('id', payment['merch_checkout_id']).limit(1).execute())
+                    chk_rows = chk.data if isinstance(chk.data, list) else []
+                    parent_cancelled = bool(chk_rows and chk_rows[0].get('status') == 'cancelled')
+                elif payment.get('order_type') == 'photo_unlock' and payment.get('photo_purchase_id'):
+                    pp = (sb.table('photo_purchases').select('status')
+                          .eq('id', payment['photo_purchase_id']).limit(1).execute())
+                    pp_rows = pp.data if isinstance(pp.data, list) else []
+                    parent_cancelled = bool(pp_rows and pp_rows[0].get('status') == 'cancelled')
+                if parent_cancelled:
+                    _cancel_hitpay_pr_rows(sb, [payment])
+                    summary['recorded'] += 1
 
             sb.table('audit_log').insert({
                 'action': 'payment_reconciled',
