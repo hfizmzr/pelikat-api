@@ -2082,6 +2082,8 @@ class TestDoubleChargeHardening:
         assert body['already_paid'] is True
 
     def test_cancel_pending_payments_merch_checkout_and_photo(self):
+        chk_id = '11111111-1111-4111-8111-111111111111'
+        pp_id = '22222222-2222-4222-8222-222222222222'
         rows = [{'provider_request_id': 'pr-old-1', 'order_type': 'merch_checkout', 'status': 'pending'}]
         payments = _table([])
         payments.select.return_value.eq.return_value.or_.return_value.execute.return_value = MagicMock(data=rows)
@@ -2089,7 +2091,7 @@ class TestDoubleChargeHardening:
         sb = _mock_sb(payments=payments)
         with patch('apps.payments.services.get_sb', return_value=sb), \
              patch('apps.payments.services.delete_payment_request') as mock_del:
-            status, body = services.cancel_pending_payments('merch_checkout', 'chk-1')
+            status, body = services.cancel_pending_payments('merch_checkout', chk_id)
         assert status == 200
         assert body == {'cancelled': 1}
         mock_del.assert_called_once_with('pr-old-1')
@@ -2103,13 +2105,18 @@ class TestDoubleChargeHardening:
         sb2 = _mock_sb(payments=p2)
         with patch('apps.payments.services.get_sb', return_value=sb2), \
              patch('apps.payments.services.delete_payment_request') as mock_del2:
-            status2, body2 = services.cancel_pending_payments('photo_unlock', 'pp-1')
+            status2, body2 = services.cancel_pending_payments('photo_unlock', pp_id)
         assert status2 == 200
         assert body2 == {'cancelled': 1}
         mock_del2.assert_called_once_with('pr-photo-1')
 
+    def test_cancel_pending_payments_rejects_invalid_target_uuid(self):
+        status, body = services.cancel_pending_payments('merch_checkout', 'not-a-uuid,id.eq.evil')
+        assert status == 422
+        assert body == {'error': 'Invalid target_id'}
+
     def test_cancel_pending_payments_rejects_unsupported_type(self):
-        status, body = services.cancel_pending_payments('registration', 'reg-1')
+        status, body = services.cancel_pending_payments('registration', '11111111-1111-4111-8111-111111111111')
         assert status == 422
         assert 'error' in body
 
@@ -2117,12 +2124,17 @@ class TestDoubleChargeHardening:
         payments = _table([])
         payments.select.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[
             {'provider_request_id': 'pr-superseded', 'order_type': 'merch_checkout', 'status': 'pending', 'merch_checkout_id': 'chk-old'},
+            {'provider_request_id': 'pr-still-active', 'order_type': 'merch_checkout', 'status': 'pending', 'merch_checkout_id': 'chk-active'},
         ])
         payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
         payments.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
         merch_orders = _table([{'id': 'ord-1', 'delivery_fee': '5.00', 'status': 'pending'}])
         merch_orders.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[
             {'id': 'ord-1', 'delivery_fee': '5.00', 'status': 'pending'},
+        ])
+        merch_checkouts = _table([])
+        merch_checkouts.select.return_value.in_.return_value.eq.return_value.execute.return_value = MagicMock(data=[
+            {'id': 'chk-old', 'status': 'cancelled'},
         ])
         merch_order_items = _table([])
         merch_order_items.select.return_value.in_.return_value.execute.return_value = MagicMock(data=[
@@ -2135,6 +2147,7 @@ class TestDoubleChargeHardening:
             payments=payments,
             merch_orders=merch_orders,
             merch_order_items=merch_order_items,
+            merch_checkouts=merch_checkouts,
         )
         with patch('apps.payments.services.get_sb', return_value=sb), \
              patch('apps.payments.services.delete_payment_request') as mock_del, \

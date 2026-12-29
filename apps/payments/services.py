@@ -11,6 +11,7 @@ import json
 import logging
 import re
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
@@ -1033,6 +1034,10 @@ def cancel_pending_payments(order_type: str, target_id: str) -> tuple[int, dict]
         return 422, {'error': 'Unsupported order_type for cancel'}
     if not target_id:
         return 422, {'error': 'target_id is required'}
+    try:
+        uuid.UUID(str(target_id))
+    except ValueError:
+        return 422, {'error': 'Invalid target_id'}
 
     sb = get_sb()
     query = (sb.table('payments')
@@ -1056,10 +1061,12 @@ def cancel_pending_payments(order_type: str, target_id: str) -> tuple[int, dict]
 def _cancel_superseded_runner_prs(sb, order_type: str, runner_id: str,
                                   current_target_id: str | None) -> int:
     """Best-effort void older pending HitPay PRs for the same runner when a
-    new merch_checkout or photo_unlock replaces them."""
+    new merch_checkout or photo_unlock replaces them — only for parent
+    checkouts/purchases that are actually marked 'cancelled' in Postgres."""
     if not runner_id or not current_target_id:
         return 0
     col = 'merch_checkout_id' if order_type == 'merch_checkout' else 'photo_purchase_id'
+    parent_table = 'merch_checkouts' if order_type == 'merch_checkout' else 'photo_purchases'
     try:
         res = (sb.table('payments')
                .select(f'provider_request_id,order_type,status,{col}')
@@ -1067,10 +1074,22 @@ def _cancel_superseded_runner_prs(sb, order_type: str, runner_id: str,
                .eq('runner_id', runner_id)
                .eq('status', 'pending')
                .execute())
-        rows = [
+        candidates = [
             r for r in (res.data if isinstance(res.data, list) else [])
-            if str(r.get(col) or '') != str(current_target_id)
+            if r.get(col) and str(r.get(col)) != str(current_target_id)
         ]
+        if not candidates:
+            return 0
+        target_ids = list({str(r[col]) for r in candidates})
+        parent_res = (sb.table(parent_table)
+                      .select('id,status')
+                      .in_('id', target_ids)
+                      .eq('status', 'cancelled')
+                      .execute())
+        cancelled_ids = {
+            str(p['id']) for p in (parent_res.data if isinstance(parent_res.data, list) else [])
+        }
+        rows = [r for r in candidates if str(r.get(col)) in cancelled_ids]
         return _cancel_hitpay_pr_rows(sb, rows)
     except Exception:
         logger.warning(
