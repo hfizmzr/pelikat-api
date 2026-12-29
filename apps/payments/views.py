@@ -81,3 +81,20 @@ def refund_view(request):
         actor_id=request.data.get('actor_id'),
     )
     return Response(body, status=status)
+
+
+@api_view(['POST'])
+def cancel_payment_view(request):
+    """
+    POST /payments/cancel  (internal-key)
+
+    Body: {order_type, target_id}
+    Best-effort voids pending HitPay PRs for a cancelled merch_checkout,
+    merch order, or photo_unlock.
+    """
+    order_type = request.data.get('order_type')
+    target_id = request.data.get('target_id')
+    if not order_type or not target_id:
+        return Response({'error': 'order_type and target_id are required'}, status=400)
+    status, body = services.cancel_pending_payments(str(order_type), str(target_id))
+    return Response(body, status=status)

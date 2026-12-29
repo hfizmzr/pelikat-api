@@ -84,3 +84,24 @@ class TestPaymentViewsValidation:
             )
         assert with_actor.status_code == 200
         mock_refund.assert_called_once_with('hp-123', None, actor_id='user-1')
+
+    def test_cancel_requires_fields_and_delegates(self, api_client, internal_api_key):
+        bad = api_client.post(
+            '/payments/cancel',
+            data={'order_type': 'merch_checkout'},
+            content_type='application/json',
+            **internal_api_key,
+        )
+        assert bad.status_code == 400
+        assert bad.json() == {'error': 'order_type and target_id are required'}
+
+        with patch('apps.payments.views.services.cancel_pending_payments', return_value=(200, {'cancelled': 1})) as mock_cancel:
+            ok = api_client.post(
+                '/payments/cancel',
+                data={'order_type': 'merch_checkout', 'target_id': 'chk-1'},
+                content_type='application/json',
+                **internal_api_key,
+            )
+        assert ok.status_code == 200
+        assert ok.json() == {'cancelled': 1}
+        mock_cancel.assert_called_once_with('merch_checkout', 'chk-1')
