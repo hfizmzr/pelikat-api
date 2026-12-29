@@ -989,6 +989,18 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
         'qr_code_data': {'qr_code': qr_code} if qr_code else None,
     }).eq('provider_request_id', provider_request_id).execute()
 
+    # Re-check parent status after the sentinel swap in case the runner
+    # cancelled the checkout/purchase while HitPay was creating the PR.
+    if order_type in ('merch_checkout', 'photo_unlock') and (merch_checkout_id or photo_purchase_id):
+        parent_table = 'merch_checkouts' if order_type == 'merch_checkout' else 'photo_purchases'
+        parent_id = merch_checkout_id or photo_purchase_id
+        parent_check = (sb.table(parent_table).select('status')
+                        .eq('id', parent_id).limit(1).execute())
+        parent_rows = parent_check.data if isinstance(parent_check.data, list) else []
+        if parent_rows and parent_rows[0].get('status') == 'cancelled':
+            _cancel_hitpay_pr_rows(sb, [{'provider_request_id': pr.get('id')}])
+            return 409, {'error': 'Checkout was cancelled'}
+
     direct_link = pr.get('direct_link') or {}
     return 201, _payment_response(
         pr.get('id'),
@@ -999,30 +1011,88 @@ def create_payment(data: dict, _attempt: int = 0) -> tuple[int, dict]:
     )
 
 
+SUPERSEDED_CLEANUP_LIMIT = 3
+
+
 def _cancel_hitpay_pr_rows(sb, rows: list[dict]) -> int:
-    """Best-effort delete remote HitPay PRs for pending payment rows and mark
-    each row 'canceled' locally (guarded to still-pending)."""
+    """Delete remote HitPay PRs for pending payment rows and mark each row
+    'canceled' locally ONLY after confirmed remote deletion (or 404).
+
+    On HTTP 409, checks the remote PR status and confirms completed payments
+    via `_confirm_rpc` instead of falsely marking them canceled. On timeouts
+    or other errors, keeps the row 'pending' for reconciliation."""
     cancelled = 0
     for row in rows:
         pr_id = row.get('provider_request_id')
         if not pr_id or str(pr_id).startswith('pending:'):
             continue
+        pr_id_str = str(pr_id)
+        confirmed_void = False
         try:
-            delete_payment_request(str(pr_id))
+            del_res = delete_payment_request(pr_id_str, raise_on_error=True)
+            if del_res:
+                confirmed_void = True
+            else:
+                logger.warning(
+                    'HitPay delete returned empty/unconfirmed result for PR %s; '
+                    'keeping payment pending', pr_id_str)
+                continue
+        except HitPayError as exc:
+            if exc.status == 404:
+                confirmed_void = True
+            elif exc.status == 409:
+                try:
+                    remote = get_payment_request(pr_id_str)
+                    remote_status = remote.get('status')
+                    if remote_status == 'completed':
+                        payments = remote.get('payments') or []
+                        succeeded = next(
+                            (p for p in payments if p.get('status') == 'succeeded'),
+                            None,
+                        )
+                        _confirm_rpc(sb, pr_id_str, succeeded)
+                        logger.warning(
+                            'HitPay delete returned 409 for completed PR %s; '
+                            'confirmed payment instead of canceling', pr_id_str)
+                        continue
+                    if remote_status in ('canceled', 'expired', 'failed'):
+                        upd = (sb.table('payments')
+                               .update({'status': remote_status})
+                               .eq('provider_request_id', pr_id_str)
+                               .eq('status', 'pending')
+                               .execute())
+                        if isinstance(upd.data, list) and len(upd.data) > 0:
+                            cancelled += 1
+                        continue
+                except Exception:
+                    logger.warning(
+                        'could not verify HitPay PR %s after 409 delete; '
+                        'keeping payment pending', pr_id_str, exc_info=True)
+                continue
+            else:
+                logger.warning(
+                    'HitPay delete failed with status %s for PR %s; '
+                    'keeping payment pending', exc.status, pr_id_str)
+                continue
         except Exception:
             logger.warning(
-                'could not delete HitPay PR %s during cancel/supersede '
-                '(non-fatal; webhook owns late completion)',
-                pr_id, exc_info=True)
+                'could not delete HitPay PR %s during cancel/supersede; '
+                'keeping payment pending for reconciliation',
+                pr_id_str, exc_info=True)
+            continue
+
+        if not confirmed_void:
+            continue
         try:
-            (sb.table('payments')
-             .update({'status': 'canceled'})
-             .eq('provider_request_id', str(pr_id))
-             .eq('status', 'pending')
-             .execute())
-            cancelled += 1
+            upd = (sb.table('payments')
+                   .update({'status': 'canceled'})
+                   .eq('provider_request_id', pr_id_str)
+                   .eq('status', 'pending')
+                   .execute())
+            if isinstance(upd.data, list) and len(upd.data) > 0:
+                cancelled += 1
         except Exception:
-            logger.warning('could not mark payment %s canceled', pr_id,
+            logger.warning('could not mark payment %s canceled', pr_id_str,
                            exc_info=True)
     return cancelled
 
@@ -1040,6 +1110,27 @@ def cancel_pending_payments(order_type: str, target_id: str) -> tuple[int, dict]
         return 422, {'error': 'Invalid target_id'}
 
     sb = get_sb()
+    if order_type == 'merch_checkout':
+        parent = (sb.table('merch_checkouts').select('status')
+                  .eq('id', target_id).limit(1).execute())
+        parent_rows = parent.data if isinstance(parent.data, list) else []
+        if not parent_rows:
+            # Legacy pre-098 single merch orders are cancelled via cancelMerchCheckout.
+            parent = (sb.table('merch_orders').select('status')
+                      .eq('id', target_id).limit(1).execute())
+            parent_rows = parent.data if isinstance(parent.data, list) else []
+    elif order_type == 'merch':
+        parent = (sb.table('merch_orders').select('status')
+                  .eq('id', target_id).limit(1).execute())
+        parent_rows = parent.data if isinstance(parent.data, list) else []
+    else:
+        parent = (sb.table('photo_purchases').select('status')
+                  .eq('id', target_id).limit(1).execute())
+        parent_rows = parent.data if isinstance(parent.data, list) else []
+
+    if not parent_rows or parent_rows[0].get('status') != 'cancelled':
+        return 409, {'error': 'Parent is not cancelled'}
+
     query = (sb.table('payments')
              .select('provider_request_id,order_type,status')
              .eq('status', 'pending'))
@@ -1090,7 +1181,7 @@ def _cancel_superseded_runner_prs(sb, order_type: str, runner_id: str,
             str(p['id']) for p in (parent_res.data if isinstance(parent_res.data, list) else [])
         }
         rows = [r for r in candidates if str(r.get(col)) in cancelled_ids]
-        return _cancel_hitpay_pr_rows(sb, rows)
+        return _cancel_hitpay_pr_rows(sb, rows[:SUPERSEDED_CLEANUP_LIMIT])
     except Exception:
         logger.warning(
             'superseded PR cleanup failed for runner=%s order_type=%s',
@@ -1586,8 +1677,8 @@ def reconcile_stale_payments() -> dict:
                     pp_rows = pp.data if isinstance(pp.data, list) else []
                     parent_cancelled = bool(pp_rows and pp_rows[0].get('status') == 'cancelled')
                 if parent_cancelled:
-                    _cancel_hitpay_pr_rows(sb, [payment])
-                    summary['recorded'] += 1
+                    if _cancel_hitpay_pr_rows(sb, [payment]) > 0:
+                        summary['recorded'] += 1
 
             sb.table('audit_log').insert({
                 'action': 'payment_reconciled',

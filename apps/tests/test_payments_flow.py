@@ -2087,28 +2087,127 @@ class TestDoubleChargeHardening:
         rows = [{'provider_request_id': 'pr-old-1', 'order_type': 'merch_checkout', 'status': 'pending'}]
         payments = _table([])
         payments.select.return_value.eq.return_value.or_.return_value.execute.return_value = MagicMock(data=rows)
-        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
-        sb = _mock_sb(payments=payments)
+        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[{'id': 'p-1'}])
+        merch_checkouts = _table([{'status': 'cancelled'}])
+        sb = _mock_sb(payments=payments, merch_checkouts=merch_checkouts)
         with patch('apps.payments.services.get_sb', return_value=sb), \
-             patch('apps.payments.services.delete_payment_request') as mock_del:
+             patch('apps.payments.services.delete_payment_request', return_value={'success': True}) as mock_del:
             status, body = services.cancel_pending_payments('merch_checkout', chk_id)
         assert status == 200
         assert body == {'cancelled': 1}
-        mock_del.assert_called_once_with('pr-old-1')
+        mock_del.assert_called_once_with('pr-old-1', raise_on_error=True)
         payments.update.assert_called_once_with({'status': 'canceled'})
 
         # Photo unlock
         photo_rows = [{'provider_request_id': 'pr-photo-1', 'order_type': 'photo_unlock', 'status': 'pending'}]
         p2 = _table([])
         p2.select.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=photo_rows)
-        p2.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
-        sb2 = _mock_sb(payments=p2)
+        p2.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[{'id': 'p-2'}])
+        photo_purchases = _table([{'status': 'cancelled'}])
+        sb2 = _mock_sb(payments=p2, photo_purchases=photo_purchases)
         with patch('apps.payments.services.get_sb', return_value=sb2), \
-             patch('apps.payments.services.delete_payment_request') as mock_del2:
+             patch('apps.payments.services.delete_payment_request', return_value={'success': True}) as mock_del2:
             status2, body2 = services.cancel_pending_payments('photo_unlock', pp_id)
         assert status2 == 200
         assert body2 == {'cancelled': 1}
-        mock_del2.assert_called_once_with('pr-photo-1')
+        mock_del2.assert_called_once_with('pr-photo-1', raise_on_error=True)
+
+    def test_cancel_pending_payments_returns_409_when_parent_not_cancelled(self):
+        chk_id = '11111111-1111-4111-8111-111111111111'
+        sb = _mock_sb(merch_checkouts=_table([{'status': 'pending'}]))
+        with patch('apps.payments.services.get_sb', return_value=sb), \
+             patch('apps.payments.services.delete_payment_request') as mock_del:
+            status, body = services.cancel_pending_payments('merch_checkout', chk_id)
+        assert status == 409
+        assert body == {'error': 'Parent is not cancelled'}
+        mock_del.assert_not_called()
+
+    def test_cancel_hitpay_pr_rows_keeps_pending_on_failure_and_timeout(self):
+        payments = _table([])
+        sb = _mock_sb(payments=payments)
+        with patch('apps.payments.services.delete_payment_request', return_value=None):
+            assert services._cancel_hitpay_pr_rows(sb, [{'provider_request_id': 'pr-fail'}]) == 0
+        with patch('apps.payments.services.delete_payment_request', side_effect=TimeoutError('timeout')):
+            assert services._cancel_hitpay_pr_rows(sb, [{'provider_request_id': 'pr-timeout'}]) == 0
+        payments.update.assert_not_called()
+
+    def test_cancel_hitpay_pr_rows_409_confirms_completed_payment(self):
+        payments = _table([])
+        sb = _mock_sb(payments=payments)
+        remote = {
+            'id': 'pr-done',
+            'status': 'completed',
+            'payments': [{'id': 'pay-99', 'status': 'succeeded', 'payment_type': 'fpx'}],
+        }
+        with patch('apps.payments.services.delete_payment_request', side_effect=HitPayError('already completed', status=409)), \
+             patch('apps.payments.services.get_payment_request', return_value=remote), \
+             patch('apps.payments.services._confirm_rpc') as mock_confirm:
+            assert services._cancel_hitpay_pr_rows(sb, [{'provider_request_id': 'pr-done'}]) == 0
+        mock_confirm.assert_called_once_with(sb, 'pr-done', remote['payments'][0])
+        payments.update.assert_not_called()
+
+    def test_cancel_hitpay_pr_rows_counts_only_updated_rows(self):
+        payments = _table([])
+        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
+        sb = _mock_sb(payments=payments)
+        with patch('apps.payments.services.delete_payment_request', return_value={'success': True}):
+            assert services._cancel_hitpay_pr_rows(sb, [{'provider_request_id': 'pr-race'}]) == 0
+
+    def test_cancel_superseded_runner_prs_respects_cleanup_limit(self):
+        payments = _table([])
+        payments.select.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[
+            {'provider_request_id': f'pr-{i}', 'order_type': 'merch_checkout', 'status': 'pending', 'merch_checkout_id': f'chk-{i}'}
+            for i in range(6)
+        ])
+        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[{'id': 'x'}])
+        merch_checkouts = _table([])
+        merch_checkouts.select.return_value.in_.return_value.eq.return_value.execute.return_value = MagicMock(data=[
+            {'id': f'chk-{i}', 'status': 'cancelled'} for i in range(6)
+        ])
+        sb = _mock_sb(payments=payments, merch_checkouts=merch_checkouts)
+        with patch('apps.payments.services.delete_payment_request', return_value={'success': True}) as mock_del:
+            count = services._cancel_superseded_runner_prs(sb, 'merch_checkout', 'runner-1', 'chk-new')
+        assert count == services.SUPERSEDED_CLEANUP_LIMIT
+        assert mock_del.call_count == services.SUPERSEDED_CLEANUP_LIMIT
+
+    def test_create_payment_voids_pr_if_parent_cancelled_mid_create(self):
+        payments = _table([])
+        payments.select.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
+        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[{'id': 'p-1'}])
+        payments.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
+        merch_orders = _table([{'id': 'ord-1', 'delivery_fee': '5.00', 'status': 'pending'}])
+        merch_orders.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[
+            {'id': 'ord-1', 'delivery_fee': '5.00', 'status': 'pending'},
+        ])
+        merch_order_items = _table([])
+        merch_order_items.select.return_value.in_.return_value.execute.return_value = MagicMock(data=[
+            {'order_id': 'ord-1', 'quantity': 1, 'unit_price': '35.00'},
+        ])
+        merch_order_items.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[
+            {'order_id': 'ord-1', 'quantity': 1, 'unit_price': '35.00'},
+        ])
+        merch_checkouts = _table([{'status': 'cancelled'}])
+        sb = _claim_sb(
+            payments=payments,
+            merch_orders=merch_orders,
+            merch_order_items=merch_order_items,
+            merch_checkouts=merch_checkouts,
+        )
+        with patch('apps.payments.services.get_sb', return_value=sb), \
+             patch('apps.payments.services.delete_payment_request', return_value={'success': True}) as mock_del, \
+             patch('apps.payments.services.create_payment_request', return_value={
+                 'id': 'pr-mid-cancel', 'url': 'https://hitpay.test/new', 'status': 'pending',
+             }):
+            status, body = services.create_payment({
+                'order_type': 'merch_checkout',
+                'merch_checkout_id': 'chk-race',
+                'runner_id': 'runner-1',
+                'email': 'a@example.com',
+                'name': 'Aina',
+            })
+        assert status == 409
+        assert body == {'error': 'Checkout was cancelled'}
+        mock_del.assert_called_once_with('pr-mid-cancel', raise_on_error=True)
 
     def test_cancel_pending_payments_rejects_invalid_target_uuid(self):
         status, body = services.cancel_pending_payments('merch_checkout', 'not-a-uuid,id.eq.evil')
@@ -2126,7 +2225,7 @@ class TestDoubleChargeHardening:
             {'provider_request_id': 'pr-superseded', 'order_type': 'merch_checkout', 'status': 'pending', 'merch_checkout_id': 'chk-old'},
             {'provider_request_id': 'pr-still-active', 'order_type': 'merch_checkout', 'status': 'pending', 'merch_checkout_id': 'chk-active'},
         ])
-        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
+        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[{'id': 'p-1'}])
         payments.update.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
         merch_orders = _table([{'id': 'ord-1', 'delivery_fee': '5.00', 'status': 'pending'}])
         merch_orders.select.return_value.eq.return_value.execute.return_value = MagicMock(data=[
@@ -2150,7 +2249,7 @@ class TestDoubleChargeHardening:
             merch_checkouts=merch_checkouts,
         )
         with patch('apps.payments.services.get_sb', return_value=sb), \
-             patch('apps.payments.services.delete_payment_request') as mock_del, \
+             patch('apps.payments.services.delete_payment_request', return_value={'success': True}) as mock_del, \
              patch('apps.payments.services.create_payment_request', return_value={
                  'id': 'pr-new', 'url': 'https://hitpay.test/new', 'status': 'pending',
              }) as mock_create:
@@ -2163,7 +2262,7 @@ class TestDoubleChargeHardening:
             })
         assert status == 201
         assert mock_create.call_args.args[0]['expires_after'] == '15 mins'
-        mock_del.assert_called_once_with('pr-superseded')
+        mock_del.assert_called_once_with('pr-superseded', raise_on_error=True)
 
     def test_reconcile_voids_pending_pr_for_cancelled_merch_checkout(self):
         stale_row = {
@@ -2174,15 +2273,15 @@ class TestDoubleChargeHardening:
         }
         payments = _table([])
         payments.select.return_value.eq.return_value.lt.return_value.execute.return_value = MagicMock(data=[stale_row])
-        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[])
+        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[{'id': 'p-1'}])
         merch_checkouts = _table([{'status': 'cancelled'}])
         sb = _mock_sb(payments=payments, merch_checkouts=merch_checkouts)
         with patch('apps.payments.services.get_sb', return_value=sb), \
              patch('apps.payments.services.get_payment_request', return_value={'status': 'pending'}), \
-             patch('apps.payments.services.delete_payment_request') as mock_del:
+             patch('apps.payments.services.delete_payment_request', return_value={'success': True}) as mock_del:
             summary = services.reconcile_stale_payments()
         assert summary['recorded'] == 1
-        mock_del.assert_called_once_with('pr-stale-chk')
+        mock_del.assert_called_once_with('pr-stale-chk', raise_on_error=True)
         assert any(
             c.args[0] == {'status': 'canceled'}
             for c in payments.update.call_args_list

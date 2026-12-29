@@ -190,6 +190,20 @@ class TestDeletePaymentRequest:
         with patch('apps.payments.hitpay.httpx.delete', return_value=resp):
             assert hitpay.delete_payment_request('pr-123') is None
 
+    def test_delete_raise_on_error_returns_json_or_deleted_marker(self):
+        with patch('apps.payments.hitpay.httpx.delete', return_value=_response(200, json_body={'success': True})):
+            assert hitpay.delete_payment_request('pr-123', raise_on_error=True) == {'success': True}
+        with patch('apps.payments.hitpay.httpx.delete', return_value=_response(204, content=b'')):
+            assert hitpay.delete_payment_request('pr-123', raise_on_error=True) == {'deleted': True}
+
+    def test_delete_raise_on_error_raises_on_409(self):
+        with (
+            patch('apps.payments.hitpay.httpx.delete', return_value=_response(409, json_body={'message': 'Already completed'})),
+            pytest.raises(hitpay.HitPayError) as exc_info,
+        ):
+            hitpay.delete_payment_request('pr-123', raise_on_error=True)
+        assert exc_info.value.status == 409
+
 
 class TestCreateRefund:
     def test_create_refund_posts_payment_id_and_amount(self):
