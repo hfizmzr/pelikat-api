@@ -2170,6 +2170,47 @@ class TestDoubleChargeHardening:
         assert count == services.SUPERSEDED_CLEANUP_LIMIT
         assert mock_del.call_count == services.SUPERSEDED_CLEANUP_LIMIT
 
+    def test_cancel_superseded_runner_prs_excludes_pending_sentinels_before_limit(self):
+        rows = [
+            {'provider_request_id': f'pending:s-{i}', 'order_type': 'merch_checkout', 'status': 'pending', 'merch_checkout_id': f'chk-s-{i}'}
+            for i in range(3)
+        ] + [
+            {'provider_request_id': f'pr-real-{i}', 'order_type': 'merch_checkout', 'status': 'pending', 'merch_checkout_id': f'chk-r-{i}'}
+            for i in range(3)
+        ]
+        payments = _table([])
+        payments.select.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=rows)
+        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[{'id': 'x'}])
+        merch_checkouts = _table([])
+        merch_checkouts.select.return_value.in_.return_value.eq.return_value.execute.return_value = MagicMock(data=[
+            {'id': f'chk-r-{i}', 'status': 'cancelled'} for i in range(3)
+        ])
+        sb = _mock_sb(payments=payments, merch_checkouts=merch_checkouts)
+        with patch('apps.payments.services.delete_payment_request', return_value={'success': True}) as mock_del:
+            count = services._cancel_superseded_runner_prs(sb, 'merch_checkout', 'runner-1', 'chk-new')
+        assert count == 3
+        assert mock_del.call_count == 3
+
+    def test_reconcile_recovers_404_deleted_pr_for_cancelled_parent(self):
+        stale_row = {
+            'provider_request_id': 'pr-already-deleted',
+            'order_type': 'merch_checkout',
+            'merch_checkout_id': 'chk-cancelled',
+            'status': 'pending',
+        }
+        payments = _table([])
+        payments.select.return_value.eq.return_value.lt.return_value.execute.return_value = MagicMock(data=[stale_row])
+        payments.update.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[{'id': 'p-1'}])
+        merch_checkouts = _table([{'status': 'cancelled'}])
+        sb = _mock_sb(payments=payments, merch_checkouts=merch_checkouts)
+        with patch('apps.payments.services.get_sb', return_value=sb), \
+             patch('apps.payments.services.get_payment_request', side_effect=HitPayError('not found', status=404)):
+            summary = services.reconcile_stale_payments()
+        assert summary['recorded'] == 1
+        payments.update.assert_called_once_with({'status': 'canceled'})
+        payments.update.return_value.eq.assert_called_once_with('provider_request_id', 'pr-already-deleted')
+        payments.update.return_value.eq.return_value.eq.assert_called_once_with('status', 'pending')
+
     def test_create_payment_voids_pr_if_parent_cancelled_mid_create(self):
         payments = _table([])
         payments.select.return_value.eq.return_value.eq.return_value.eq.return_value.execute.return_value = MagicMock(data=[])

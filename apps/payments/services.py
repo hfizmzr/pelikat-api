@@ -1149,6 +1149,22 @@ def cancel_pending_payments(order_type: str, target_id: str) -> tuple[int, dict]
     return 200, {'cancelled': cancelled}
 
 
+def _is_parent_cancelled(sb, payment: dict) -> bool:
+    """Return True when the payment's linked merch/photo parent row is cancelled."""
+    order_type = payment.get('order_type')
+    if order_type == 'merch_checkout' and payment.get('merch_checkout_id'):
+        table, target_id = 'merch_checkouts', payment['merch_checkout_id']
+    elif order_type == 'merch' and payment.get('merch_order_id'):
+        table, target_id = 'merch_orders', payment['merch_order_id']
+    elif order_type == 'photo_unlock' and payment.get('photo_purchase_id'):
+        table, target_id = 'photo_purchases', payment['photo_purchase_id']
+    else:
+        return False
+    res = sb.table(table).select('status').eq('id', target_id).limit(1).execute()
+    rows = res.data if isinstance(res.data, list) else []
+    return bool(rows and rows[0].get('status') == 'cancelled')
+
+
 def _cancel_superseded_runner_prs(sb, order_type: str, runner_id: str,
                                   current_target_id: str | None) -> int:
     """Best-effort void older pending HitPay PRs for the same runner when a
@@ -1167,7 +1183,10 @@ def _cancel_superseded_runner_prs(sb, order_type: str, runner_id: str,
                .execute())
         candidates = [
             r for r in (res.data if isinstance(res.data, list) else [])
-            if r.get(col) and str(r.get(col)) != str(current_target_id)
+            if r.get(col)
+            and str(r.get(col)) != str(current_target_id)
+            and r.get('provider_request_id')
+            and not str(r['provider_request_id']).startswith('pending:')
         ]
         if not candidates:
             return 0
@@ -1637,9 +1656,24 @@ def reconcile_stale_payments() -> dict:
                 raise
 
         try:
-            pr = get_payment_request(provider_request_id)
-            summary['polled'] += 1
-            status = pr.get('status')
+            try:
+                pr = get_payment_request(provider_request_id)
+                summary['polled'] += 1
+                status = pr.get('status')
+            except HitPayError as exc:
+                if exc.status == 404 and _is_parent_cancelled(sb, payment):
+                    summary['polled'] += 1
+                    upd = (sb.table('payments')
+                           .update({'status': 'canceled'})
+                           .eq('provider_request_id', provider_request_id)
+                           .eq('status', 'pending')
+                           .execute())
+                    if isinstance(upd.data, list) and len(upd.data) > 0:
+                        summary['recorded'] += 1
+                    status = 'canceled'
+                    pr = {}
+                else:
+                    raise
 
             if status == 'completed':
                 payments = pr.get('payments') or []
@@ -1658,26 +1692,12 @@ def reconcile_stale_payments() -> dict:
                       .execute()
                 summary['completed'] += 1
             elif status in ('failed', 'expired', 'canceled'):
-                sb.table('payments').update({'status': status}) \
-                    .eq('provider_request_id', provider_request_id).execute()
-                summary['recorded'] += 1
-            elif status == 'pending':
-                # If the linked merch checkout or photo purchase was already
-                # cancelled in Postgres while the HitPay link stayed open,
-                # void the remote PR and mark the payment canceled.
-                parent_cancelled = False
-                if payment.get('order_type') == 'merch_checkout' and payment.get('merch_checkout_id'):
-                    chk = (sb.table('merch_checkouts').select('status')
-                           .eq('id', payment['merch_checkout_id']).limit(1).execute())
-                    chk_rows = chk.data if isinstance(chk.data, list) else []
-                    parent_cancelled = bool(chk_rows and chk_rows[0].get('status') == 'cancelled')
-                elif payment.get('order_type') == 'photo_unlock' and payment.get('photo_purchase_id'):
-                    pp = (sb.table('photo_purchases').select('status')
-                          .eq('id', payment['photo_purchase_id']).limit(1).execute())
-                    pp_rows = pp.data if isinstance(pp.data, list) else []
-                    parent_cancelled = bool(pp_rows and pp_rows[0].get('status') == 'cancelled')
-                if parent_cancelled and _cancel_hitpay_pr_rows(sb, [payment]) > 0:
+                if pr:
+                    sb.table('payments').update({'status': status}) \
+                        .eq('provider_request_id', provider_request_id).execute()
                     summary['recorded'] += 1
+            elif status == 'pending' and _is_parent_cancelled(sb, payment) and _cancel_hitpay_pr_rows(sb, [payment]) > 0:
+                summary['recorded'] += 1
 
             sb.table('audit_log').insert({
                 'action': 'payment_reconciled',
